@@ -1667,6 +1667,65 @@ def parse_positions(db_col: str) -> list[int]:
     return positions
 
 
+def plain_gvcf_block_end(info: str, pos: int) -> int | None:
+    """Read END from the commonest gVCF block row without full validation.
+
+    A reference-confidence file is almost entirely block rows whose INFO is
+    exactly 'END=<digits>', and read_vcf visits every one of them. This
+    answers only that shape, and only when the bounds are valid. Anything else
+    returns None and must go to gvcf_block_end, which holds the complete rules
+    and names every refusal. The caller has already established that ALT is a
+    sole placeholder.
+
+    Args:
+        info (str): Native INFO field.
+        pos (int): Native one-based POS.
+
+    Returns:
+        int | None: Inclusive block end, or None where this shape does not
+        apply and gvcf_block_end must decide.
+    """
+    if not info.startswith("END="):
+        return None
+    value = info[4:]
+    # ASCII only, matching the '[0-9]+' that gvcf_block_end requires.
+    if not (value.isascii() and value.isdigit()):
+        return None
+    end = int(value)
+    if pos < 1 or end < pos:
+        return None
+    return end
+
+
+def sorted_disjoint_bounds(
+    intervals: dict[str, list[Interval]]
+) -> dict[str, tuple[list[int], list[int]]]:
+    """Index intervals for a logarithmic overlap test, where that is safe.
+
+    build_intervals returns each chromosome's intervals merged and sorted. For
+    such a list, a block overlaps some interval exactly when it overlaps the
+    last interval starting at or before the block's end, so one bisection
+    replaces a scan. A chromosome whose list is not sorted and disjoint is
+    left out, and the caller keeps the scan for it.
+
+    Args:
+        intervals (dict[str, list[Interval]]): Per chromosome windows.
+
+    Returns:
+        dict[str, tuple[list[int], list[int]]]: Starts and ends per indexed
+        chromosome, in ascending order.
+    """
+    bounds = {}
+    for chrom, ivals in intervals.items():
+        if all(iv.start <= iv.end for iv in ivals) and all(
+            before.end < after.start for before, after in zip(ivals, ivals[1:])
+        ):
+            bounds[chrom] = (
+                [iv.start for iv in ivals], [iv.end for iv in ivals]
+            )
+    return bounds
+
+
 def build_intervals(
     db: pd.DataFrame, genome: str, flank: int = 500_000
 ) -> dict[str, list[Interval]]:
@@ -1819,6 +1878,7 @@ def read_vcf(
         for chrom in block_targets:
             block_targets[chrom] = sorted(set(block_targets[chrom]))
 
+    interval_bounds = sorted_disjoint_bounds(intervals)
     open_func = gzip.open if vcf_path.endswith(".gz") else open
     header = None
     samples: list[str] = []
@@ -1840,13 +1900,25 @@ def read_vcf(
             # PloidyScan. Costs one string comparison on every non-X/Y row.
             if ploidy_scan is not None:
                 ploidy_scan.observe(chrom, pos, samples, fields)
-            block_end = gvcf_block_end(
-                fields[4], fields[7], pos,
-                context=f"read_vcf locus={chrom}:{pos}"
-            )
+            # Nearly every row of a reference-confidence file is a plain
+            # block, so that shape is read directly. Every other row goes
+            # through the full validation, which also names any refusal.
+            block_end = None
+            if fields[4] in ("<NON_REF>", "<*>"):
+                block_end = plain_gvcf_block_end(fields[7], pos)
+            if block_end is None:
+                block_end = gvcf_block_end(
+                    fields[4], fields[7], pos,
+                    context=f"read_vcf locus={chrom}:{pos}"
+                )
             if block_end is not None:
-                if not any(pos <= iv.end and block_end >= iv.start
-                           for iv in intervals.get(chrom, ())):
+                bounds = interval_bounds.get(chrom)
+                if bounds is not None:
+                    index = bisect_right(bounds[0], block_end) - 1
+                    if index < 0 or bounds[1][index] < pos:
+                        continue
+                elif not any(pos <= iv.end and block_end >= iv.start
+                             for iv in intervals.get(chrom, ())):
                     continue
                 # PloidyScan already saw the native extent. Only blocks at a
                 # database coordinate need sample-frame parsing and projection.
