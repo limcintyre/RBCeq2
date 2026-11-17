@@ -5,10 +5,10 @@ from types import SimpleNamespace
 import pandas as pd
 
 from rbceq2.core_logic.alleles import Allele, BloodGroup, Pair
-from rbceq2.core_logic.constants import AlleleState
+from rbceq2.core_logic.constants import AlleleState, PhenoType
 from rbceq2.core_logic.utils import Zygosity, sub_alleles_relationships
 from rbceq2.db.db import Db, build_antigen_map_for_checks, prepare_db
-from rbceq2.main import find_hits, parse_args
+from rbceq2.main import find_hits, format_called_phenotypes, parse_args
 from rbceq2.core_logic.data_procesing import (
     explicit_no_data_loci, get_genotypes,
     reference_fallback_blocked_by_no_data,
@@ -175,6 +175,86 @@ class TestStrictFallbackGuards(unittest.TestCase):
         bg = self.apply(self.group(normal=[pair]), strict=False)
         self.assertEqual(bg.alleles[AlleleState.NORMAL], [pair])
         self.assertFalse(bg.filtered_out.get(REASON))
+
+
+class TestUndeterminedPhenotypeAlternative(unittest.TestCase):
+    """An unnamed genotype slot always shows in the phenotype."""
+
+    def render(self, phenotypes, own_genotypes):
+        bg = SimpleNamespace(phenotypes={PhenoType.numeric: dict(phenotypes)})
+        return format_called_phenotypes(bg, PhenoType.numeric, own_genotypes)
+
+    def test_partial_candidate_beside_named_pair_is_written_last(self):
+        self.assertEqual(
+            self.render(
+                {'a': 'TEST:1,2', 'b': 'TEST:1,-2'},
+                ['TEST*02/TEST*03', 'TEST*02/TEST*02', 'TEST*02/Undetermined'],
+            ),
+            'TEST:1,-2 | TEST:1,2 | Undetermined',
+        )
+
+    def test_named_pairs_alone_are_unchanged(self):
+        self.assertEqual(
+            self.render({'a': 'TEST:1,2', 'b': 'TEST:1,2'}, ['TEST*02/TEST*03']),
+            'TEST:1,2',
+        )
+
+    def test_named_pair_without_this_notation_stays_empty(self):
+        self.assertEqual(self.render({'a': ''}, ['TEST*02/TEST*03']), '')
+        self.assertEqual(self.render({}, ['TEST*02/TEST*03']), '')
+
+    def test_only_partial_candidates_are_undetermined(self):
+        for genotypes in (
+            ['TEST*02/Undetermined'],
+            ['TEST*02/Undetermined', 'TEST*03/Undetermined'],
+            ['Undetermined/Undetermined'], ['Undetermined/-'],
+            ['Undetermined/TEST*ABSENT'], [],
+        ):
+            with self.subTest(genotypes=genotypes):
+                self.assertEqual(self.render({}, genotypes), 'Undetermined')
+
+    def test_empty_notation_beside_partial_candidate_adds_no_separator(self):
+        self.assertEqual(
+            self.render({'a': ''}, ['TEST*02/TEST*03', 'TEST*02/Undetermined']),
+            'Undetermined',
+        )
+
+    def test_other_second_slot_markers_are_not_undetermined(self):
+        for genotypes in (['TEST*02/-'], ['TEST*02/Novel_gene_deletion'],
+                          ['TEST*02/TEST*ABSENT']):
+            with self.subTest(genotypes=genotypes):
+                self.assertEqual(self.render({'a': 'TEST:1'}, genotypes), 'TEST:1')
+
+    def test_strict_pipeline_writes_undetermined_in_both_tables(self):
+        """A refused reference homozygote is undetermined in each notation."""
+        db = Db(ref="GRCh38", df=prepare_db())
+        row = db.df.loc[db.df["Genotype"] == "CROM*-01"].iloc[0]
+        pos, ref, _ = row["GRCh38"].split("_")
+        kn = {"KN": [a for a in db.make_alleles() if a.blood_group == "KN"]}
+        relations, group = sub_alleles_relationships(kn, "KN")
+        frame = pd.DataFrame([[
+            "chr1", pos, ".", ref, "<NON_REF>", ".", ".",
+            f"END={pos}", "GT", "./.",
+        ]], columns=["CHROM", "POS", "ID", "REF", "ALT", "QUAL",
+                     "FILTER", "INFO", "FORMAT", "SAMPLE"])
+        outputs = {}
+        for strict in (False, True):
+            args = parse_args(["--reference_genome", "GRCh38"]
+                              + (["--strict"] if strict else []))
+            outputs[strict] = find_hits(
+                db, (frame, "audit_sample"), args=args,
+                allele_relationships={group: relations},
+                excluded=["RHD", "RHCE"],
+                ant_mapping=build_antigen_map_for_checks(db.df),
+            )
+        _, genos, numeric, alpha, *_ = outputs[True]
+        self.assertIn("Undetermined", genos["CROM"].split("/"))
+        self.assertEqual(numeric["CROM"], "Undetermined")
+        self.assertEqual(alpha["CROM"], "Undetermined")
+        _, genos, numeric, alpha, *_ = outputs[False]
+        self.assertNotIn("Undetermined", genos["CROM"])
+        self.assertNotIn("Undetermined", numeric["CROM"])
+        self.assertNotIn("Undetermined", alpha["CROM"])
 
 
 if __name__ == '__main__':

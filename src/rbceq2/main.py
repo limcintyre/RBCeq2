@@ -23,6 +23,7 @@ import rbceq2.phenotype.choose_pheno as ph
 from rbceq2.core_logic.constants import (
     PhenoType,
     DB_VERSION,
+    UNDETERMINED_PHENOTYPE,
     UNDETERMINED_SLOT,
     VERSION,
 )
@@ -418,6 +419,50 @@ def find_hits_or_failure(
         )
 
 
+def format_called_phenotypes(
+    bg, ant_type: PhenoType, own_genotypes: list[str]
+) -> str:
+    """Join a blood group's phenotype alternatives for the output tables.
+
+    Phenotypes exist only for fully named pairs. A reported genotype candidate
+    with an unnamed slot is one more alternative and has no phenotype, so
+    UNDETERMINED_PHENOTYPE is written for it, last. A group with no genotype at
+    all is reported 'Undetermined/Undetermined' and is treated the same way.
+
+    This is written in both notations, including for a group the database gives
+    no phenotype in that notation. An empty cell is then left with one meaning:
+    the genotype is fully named and has no phenotype in that notation.
+
+    Args:
+        bg (BloodGroup): The blood group after the phenotype stages.
+        ant_type (PhenoType): Numeric or alphanumeric.
+        own_genotypes (list[str]): The group's reported genotype strings, taken
+            before another group's are copied in beside them for reporting.
+            Those make no statement about this group.
+
+    Returns:
+        str: Alternatives separated by ' | ', sorted, with the undetermined
+        alternative last where it applies.
+
+    Example:
+        genotypes -> ['KN*01.-05+KN*01.10+KN*01.12+KN*01W/KN*01.-08',
+                      'KN*01.-08/Undetermined']
+        numeric   -> 'KN:1,-2,3,4,5,-6,-7,8,9,10,11,12,13 | Undetermined'
+
+        genotypes -> ['KN*01.-05/Undetermined']
+        numeric   -> 'Undetermined'
+    """
+    phenotypes = sorted(set(bg.phenotypes[ant_type].values()))
+    if not own_genotypes or any(
+        UNDETERMINED_SLOT in genotype.split("/") for genotype in own_genotypes
+    ):
+        # An empty entry is a named pair without a phenotype in this notation.
+        # Beside the undetermined alternative it would only add a separator.
+        phenotypes = [pheno for pheno in phenotypes if pheno]
+        phenotypes.append(UNDETERMINED_PHENOTYPE)
+    return " | ".join(phenotypes)
+
+
 def find_hits(
     db: Db,
     vcf: tuple[pd.DataFrame, str] | Path,
@@ -659,6 +704,9 @@ def find_hits(
         ))
     res = strict_reference_fallback(res)
 
+    # Taken before the FUT1/FUT2 exchange below, which copies each group's
+    # genotypes into the other's for reporting.
+    own_genotypes = {k: list(bg.genotypes) for k, bg in res.items()}
     fut2s = res["FUT2"].genotypes.copy()
     fut1s = res["FUT1"].genotypes.copy()
     for allele_pair in fut2s:
@@ -709,11 +757,15 @@ def find_hits(
     res = ph.FUT1(res)
 
     formated_called_numeric_phenos = {
-        k: " | ".join(sorted(set(bg.phenotypes[PhenoType.numeric].values())))
+        k: format_called_phenotypes(
+            bg, PhenoType.numeric, own_genotypes[k]
+        )
         for k, bg in res.items()
     }
     formated_called_alphanumeric_phenos = {
-        k: " | ".join(sorted(set(bg.phenotypes[PhenoType.alphanumeric].values())))
+        k: format_called_phenotypes(
+            bg, PhenoType.alphanumeric, own_genotypes[k]
+        )
         for k, bg in res.items()
     }
 

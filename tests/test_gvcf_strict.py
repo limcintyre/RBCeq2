@@ -162,8 +162,10 @@ class TestGvcfStrict(unittest.TestCase):
         for name in groups:
             with self.subTest(group=name):
                 with self.subTest(check="phenotypes"):
-                    self.assertFalse(result[2].get(name))
-                    self.assertFalse(result[3].get(name))
+                    # A refused group is undetermined by name in each
+                    # notation; an empty phenotype belongs to a named call.
+                    self.assertEqual(result[2].get(name), "Undetermined")
+                    self.assertEqual(result[3].get(name), "Undetermined")
                 self.assertIn(name, result[4])
                 group = result[4][name]
                 removed = group.filtered_out.get(REASON, [])

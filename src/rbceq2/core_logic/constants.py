@@ -671,6 +671,19 @@ chromosome and gene copies and must not be conflated with unresolved inference.
 
 Not an allele, never matched against the database. User visible and documented."""
 
+UNDETERMINED_PHENOTYPE = "Undetermined"
+"""Written as a phenotype alternative for each blood group with a reported genotype
+candidate whose slot is unnamed, e.g. 'KN:1,-2,3 | Undetermined', and as the whole
+phenotype where no candidate is fully named.
+
+A candidate with an unnamed slot has no phenotype of its own. Listing only the
+phenotypes of the fully named candidates would present them as the complete answer
+while the genotype column says otherwise, and leaving the cell empty would be
+indistinguishable from a named genotype that has no phenotype in that notation.
+An empty phenotype therefore always belongs to a fully named genotype.
+
+Not an antigen, never matched against the database. User visible and documented."""
+
 PAR = {  # pseudoautosomal regions, inclusive, 1 based, keyed by build then chromosome
     # X and Y carry the same sequence inside these intervals, so a coordinate in one of
     # them is present on two chromosomes in every sample and stays diploid. A coordinate
