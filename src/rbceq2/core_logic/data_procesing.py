@@ -2052,7 +2052,9 @@ def reference_fallback_blocked_by_no_data(
     """Refuse reference fallback at uncalled defining loci in strict mode.
 
     Record removed reference pairs and retain any independently named
-    partner as a single known slot. Run after late reference insertion so
+    partner as a single known slot, also where other pairs survive: the
+    partner is then reported beside them as one further candidate with its
+    second slot unnamed. Run after late reference insertion so
     both pairing routes have completed before the fallback decision. Missing database sites
     and unreported VCF loci impose no extra requirement.
 
@@ -2122,9 +2124,12 @@ def reference_fallback_blocked_by_no_data(
             removed = True
             if state == AlleleState.CO and not bg.alleles[state]:
                 bg.alleles[state] = None
-    if removed and not any(
-        bg.alleles.get(state) for state in (AlleleState.NORMAL, AlleleState.CO)
-    ):
+    # A blocked pair's named partner was observed; only the reference beside it
+    # lacked evidence. That candidate therefore stays in the answer with the
+    # unsupported slot unnamed, whether or not another pair survives. Dropping
+    # it would present the surviving pairs as the only readings of the data.
+    partial_candidates: list[str] = []
+    if removed:
         if bg.chrom_copies == 1:
             unresolved_slot = HAPLOID_SECOND_SLOT
         elif bg.locus_copies == 1 and not named:
@@ -2133,19 +2138,27 @@ def reference_fallback_blocked_by_no_data(
             )
         else:
             unresolved_slot = UNDETERMINED_SLOT
-        known_slots = {
-            genotype for genotype in bg.single_slot_genotypes
-            if any(slot not in (UNDETERMINED_SLOT, HAPLOID_SECOND_SLOT)
-                   for slot in genotype.split("/"))
-        }
-        known_slots.update(f"{name}/{unresolved_slot}" for name in named)
-        bg.single_slot_genotypes = (
-            sorted(known_slots)
-            or bg.single_slot_genotypes
-            or [f"{UNDETERMINED_SLOT}/{unresolved_slot}"]
-        )
-    elif removed:
-        bg.single_slot_genotypes = []
+        named_slots = sorted(f"{name}/{unresolved_slot}" for name in named)
+        if any(
+            bg.alleles.get(state)
+            for state in (AlleleState.NORMAL, AlleleState.CO)
+        ):
+            # Partial strings left by earlier filters are stale once a pair is
+            # callable. Those derived from pairs blocked here are not.
+            bg.single_slot_genotypes = named_slots
+            partial_candidates = named_slots
+        else:
+            known_slots = {
+                genotype for genotype in bg.single_slot_genotypes
+                if any(slot not in (UNDETERMINED_SLOT, HAPLOID_SECOND_SLOT)
+                       for slot in genotype.split("/"))
+            }
+            known_slots.update(named_slots)
+            bg.single_slot_genotypes = (
+                sorted(known_slots)
+                or bg.single_slot_genotypes
+                or [f"{UNDETERMINED_SLOT}/{unresolved_slot}"]
+            )
     if removed or slot_changed:
         # add_refs creates late groups without a co-existing state.
         # The genotype renderer expects that state even when unused.
@@ -2153,6 +2166,12 @@ def reference_fallback_blocked_by_no_data(
         get_genotypes(
             {bg.type: bg}, reference_alleles=reference_alleles,
             gene_absent_subtypes=gene_absent_subtypes,
+        )
+        # The renderer writes surviving pairs and ignores partial strings while
+        # any pair exists, so the partial candidates are appended after it.
+        bg.genotypes.extend(
+            candidate for candidate in partial_candidates
+            if candidate not in bg.genotypes
         )
     return bg
 

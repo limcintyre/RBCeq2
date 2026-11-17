@@ -51,12 +51,36 @@ class TestStrictFallbackGuards(unittest.TestCase):
         self.assertEqual(bg.genotypes, ['TEST*02+TEST*03/Undetermined'])
         self.assertIn(pair, bg.filtered_out[REASON])
 
-    def test_callable_pair_remains_without_stale_partial_output(self):
+    def test_blocked_partner_stays_a_candidate_beside_callable_pair(self):
         blocked, allowed = Pair(self.ref, self.alt), Pair(self.alt, self.alt)
         bg = self.group(normal=[blocked, allowed])
         bg.single_slot_genotypes = ['TEST*01/Undetermined']
         self.apply(bg)
         self.assertEqual(bg.alleles[AlleleState.NORMAL], [allowed])
+        self.assertEqual(
+            bg.genotypes, ['TEST*02/TEST*02', 'TEST*02/Undetermined']
+        )
+        # The stale reference slot is gone; the blocked pair's partner is not.
+        self.assertEqual(bg.single_slot_genotypes, ['TEST*02/Undetermined'])
+        # The trail holds the refused reference slot and the blocked pair.
+        self.assertEqual(bg.filtered_out[REASON], [self.ref, blocked])
+
+    def test_blocked_co_partner_stays_a_candidate_beside_compound_pair(self):
+        compound = allele('TEST*02+TEST*03',
+                          variants=frozenset({'1:200_A_G', '1:300_C_T'}))
+        other = allele('TEST*04', variants=frozenset({'1:400_C_T'}))
+        blocked, allowed = Pair(self.ref, other), Pair(compound, other)
+        bg = self.apply(self.group(co=[blocked, allowed]))
+        self.assertEqual(bg.alleles[AlleleState.CO], [allowed])
+        self.assertEqual(
+            bg.genotypes,
+            ['TEST*02+TEST*03/TEST*04', 'TEST*04/Undetermined'],
+        )
+        self.assertIn(blocked, bg.filtered_out[REASON])
+
+    def test_blocked_reference_homozygote_adds_no_candidate(self):
+        blocked, allowed = Pair(self.ref, self.ref), Pair(self.alt, self.alt)
+        bg = self.apply(self.group(normal=[blocked, allowed]))
         self.assertEqual(bg.genotypes, ['TEST*02/TEST*02'])
         self.assertEqual(bg.single_slot_genotypes, [])
 
