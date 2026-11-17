@@ -78,6 +78,28 @@ class TestStrictFallbackGuards(unittest.TestCase):
         )
         self.assertIn(blocked, bg.filtered_out[REASON])
 
+    def test_partner_of_an_unreported_blocked_pair_is_not_a_candidate(self):
+        """Only pairs the renderer would have reported leave a candidate."""
+        third = allele('TEST*03', variants=frozenset({'1:300_C_T'}))
+        compound = allele('TEST*02+TEST*03',
+                          variants=frozenset({'1:200_A_G', '1:300_C_T'}))
+        ordinary = [Pair(self.ref, self.alt), Pair(self.ref, third)]
+        reported = [Pair(self.ref, compound), Pair(self.alt, third)]
+        bg = self.apply(self.group(normal=ordinary, co=reported))
+        self.assertEqual(
+            bg.genotypes, ['TEST*02/TEST*03', 'TEST*02+TEST*03/Undetermined']
+        )
+        # Every blocked pair is still recorded, reported or not.
+        self.assertEqual(len(bg.filtered_out[REASON]), 3)
+
+    def test_unreported_blocked_pair_alone_names_nothing(self):
+        compound = allele('TEST*02+TEST*03',
+                          variants=frozenset({'1:200_A_G', '1:300_C_T'}))
+        bg = self.apply(self.group(
+            normal=[Pair(self.ref, self.alt)], co=[Pair(self.ref, compound)]
+        ))
+        self.assertEqual(bg.genotypes, ['TEST*02+TEST*03/Undetermined'])
+
     def test_blocked_reference_homozygote_adds_no_candidate(self):
         blocked, allowed = Pair(self.ref, self.ref), Pair(self.alt, self.alt)
         bg = self.apply(self.group(normal=[blocked, allowed]))

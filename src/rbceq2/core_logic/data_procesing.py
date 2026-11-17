@@ -2096,6 +2096,13 @@ def reference_fallback_blocked_by_no_data(
             reference
         )
 
+    # The renderer reports co-existing pairs wherever that state exists and
+    # ordinary pairs only where it does not. A blocked pair in the other state
+    # was never part of the answer, so its partner is not a candidate to keep.
+    reported_state = (
+        AlleleState.CO if bg.alleles.get(AlleleState.CO) is not None
+        else AlleleState.NORMAL
+    )
     named = set()
     removed = False
     for state in (AlleleState.NORMAL, AlleleState.CO):
@@ -2112,10 +2119,11 @@ def reference_fallback_blocked_by_no_data(
                 and not any(is_deletion_only_allele(allele) for allele in pair)
             )
         ]
-        for pair in blocked:
-            named.update(
-                allele.genotype for allele in pair if not allele.reference
-            )
+        if state == reported_state:
+            for pair in blocked:
+                named.update(
+                    allele.genotype for allele in pair if not allele.reference
+                )
         if blocked:
             bg.remove_pairs(
                 blocked, "reference_fallback_blocked_by_no_data",
