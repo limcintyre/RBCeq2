@@ -685,6 +685,72 @@ def _is_large_indel(ref: str, alt: str, threshold: int) -> bool:
     return False
 
 
+def sequence_indel_event(
+    ref: str, alt: str, min_size: int
+) -> tuple[str, int, int] | None:
+    """Type a row from its sequences when INFO declares no structural type.
+
+    The one place that turns REF and ALT lengths into an event, so that the
+    structural reader and any earlier row selection cannot disagree about
+    which sequence rows carry one.
+
+    Args:
+        ref (str): REF allele sequence.
+        alt (str): ALT field, comma-separated when several alleles are listed.
+        min_size (int): Minimum size threshold in bp.
+
+    Returns:
+        tuple[str, int, int] | None: The type (DEL, INS or INDEL), the signed
+        length taken from the first ALT allele, and the reference span in bp;
+        None when no listed length reaches the threshold.
+
+    Example:
+        >>> sequence_indel_event("ACGTACGTACGTA", "A", 10)
+        ('DEL', -12, 13)
+        >>> sequence_indel_event("A", "C", 10) is None
+        True
+    """
+    if not _is_large_indel(ref, alt, min_size):
+        return None
+    first_alt = alt.split(",")[0]
+    delta = len(first_alt) - len(ref)
+    svtype = "DEL" if delta < 0 else ("INS" if delta > 0 else "INDEL")
+    return svtype, delta, max(len(ref), 1)
+
+
+def untyped_row_can_emit_event(ref: str, alt: str, min_size: int) -> bool:
+    """Can the structural reader emit an event for a row whose INFO names no type?
+
+    Exact for sequence alleles: True only when SvReader would emit the row at
+    this threshold. A wholly symbolic ALT is answered True without looking
+    further, because its size comes from INFO, which this function is not
+    given. Rows whose INFO names a type are outside its scope; the reader
+    decides those from INFO.
+
+    Args:
+        ref (str): REF allele sequence.
+        alt (str): ALT field, comma-separated when several alleles are listed.
+        min_size (int): Minimum size threshold in bp.
+
+    Returns:
+        bool: False only if the reader is certain to emit nothing for the row.
+
+    Example:
+        >>> untyped_row_can_emit_event("ACGTACGTACGTA", "A,<NON_REF>", 10)
+        True
+        >>> untyped_row_can_emit_event("A", "C,<NON_REF>", 10)
+        False
+    """
+    if alt.startswith("<") and alt.endswith(">"):
+        return True
+    inferred = sequence_indel_event(ref, alt, min_size)
+    if inferred is None:
+        return False
+    _, svlen, span = inferred
+    size = abs(svlen) if svlen != 0 else span
+    return size >= min_size
+
+
 def _get_svlen_from_info(info: dict[str, str]) -> int:
     """Extract SVLEN from INFO dict, handling multi-allelic and missing cases.
 
@@ -755,12 +821,11 @@ class SvReader:
             svtype = info.get("SVTYPE")
             svlen = _get_svlen_from_info(info)
 
-            if svtype is None and _is_large_indel(row.REF, alt, self.min_size):
-                first_alt = alt.split(",")[0]
-                delta = len(first_alt) - len(row.REF)
-                svtype = "DEL" if delta < 0 else ("INS" if delta > 0 else "INDEL")
-                svlen = delta
-                end = pos + max(len(row.REF), 1)
+            if svtype is None:
+                inferred = sequence_indel_event(row.REF, alt, self.min_size)
+                if inferred is not None:
+                    svtype, svlen, span = inferred
+                    end = pos + span
 
             if svtype is None and alt_is_symbolic:
                 token = alt.strip("<>")
