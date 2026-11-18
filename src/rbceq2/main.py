@@ -228,7 +228,8 @@ def main():
             # the read filter is about to discard the rows carrying it. See PloidyScan.
             ploidy_scan = PloidyScan(args.reference_genome)
             multi_vcf = read_vcf(
-                str(args.vcf), intervals, db.unique_variants, ploidy_scan
+                str(args.vcf), intervals, db.unique_variants, ploidy_scan,
+                args.min_size,
             )
             haploid_by_sample = {
                 sample: frozenset(chroms)
@@ -477,7 +478,7 @@ def find_hits(
         # One file, so the scan has one entry and read_vcf has named its column 'SAMPLE'.
         ploidy_scan = PloidyScan(args.reference_genome)
         vcf_filtered_by_500kb_padded_bed = read_vcf(
-            str(vcf), intervals, db.unique_variants, ploidy_scan
+            str(vcf), intervals, db.unique_variants, ploidy_scan, args.min_size
         )
         vcf = VCF(
             vcf_filtered_by_500kb_padded_bed,

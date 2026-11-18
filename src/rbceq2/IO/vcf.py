@@ -16,6 +16,7 @@ from rbceq2.core_logic.constants import (
     PAR,
 )
 from rbceq2.core_logic.filter_semantics import FILTER_VALUE_SEPARATOR
+from rbceq2.core_logic.large_variants import untyped_row_can_emit_event
 from rbceq2.core_logic.utils import BeyondLogicError
 from rbceq2.IO.encoders import VariantEncoderFactory
 
@@ -1775,6 +1776,63 @@ def variant_in_intervals(
     return False
 
 
+def placeholder_row_carries_no_evidence(
+    ref: str, alt: str, info: str, fmt: str, min_size: int
+) -> bool:
+    """Is this a placeholder row that nothing downstream can use?
+
+    A reference-confidence file writes every small variant with a placeholder
+    allele beside the real one, for example 'C,<NON_REF>'. The symbolic test in
+    row_is_wanted keeps all of them, tens of thousands per sample, although away
+    from a database locus only two readers can use such a row: the structural
+    reader, when a sequence reaches --min_size, and the phase set bookkeeping,
+    when the row names a phase set.
+
+    True only when both are ruled out, and every doubtful shape answers False:
+
+    - the ALT must be plain sequence alleles beside the placeholder. A row that
+      is only the placeholder is a block, and any other symbolic, breakend or
+      spanning allele is left alone.
+    - INFO must name no structural type, because the structural reader types a
+      row from INFO before it looks at the sequences.
+    - FORMAT must carry no phase set. reconcile_duplicate_rows counts the rows of
+      each phase set over the whole frame, so a phased row is evidence there
+      wherever it sits.
+    - untyped_row_can_emit_event, the structural reader's own rule, must say the
+      row emits nothing at this threshold.
+
+    Args:
+        ref (str): REF field.
+        alt (str): ALT field.
+        info (str): INFO field.
+        fmt (str): FORMAT field.
+        min_size (int): The run's --min_size.
+
+    Returns:
+        bool: True if the row can be discarded without changing any result.
+
+    Example:
+        >>> placeholder_row_carries_no_evidence("A", "C,<NON_REF>", ".", "GT:GQ", 10)
+        True
+        >>> placeholder_row_carries_no_evidence("A", "C,<NON_REF>", ".", "GT:PS", 10)
+        False
+        >>> placeholder_row_carries_no_evidence("A", "C", ".", "GT:GQ", 10)
+        False
+    """
+    alleles = alt.split(",")
+    concrete = [allele for allele in alleles if allele not in ("<NON_REF>", "<*>")]
+    if not concrete or len(concrete) == len(alleles):
+        return False
+    sequence = set("ACGTNacgtn")
+    if not ref or not set(ref) <= sequence:
+        return False
+    if any(not allele or not set(allele) <= sequence for allele in concrete):
+        return False
+    if "SVTYPE" in info or "PS" in fmt:
+        return False
+    return not untyped_row_can_emit_event(ref, alt, min_size)
+
+
 def row_is_wanted(
     chrom: str,
     pos: int,
@@ -1782,13 +1840,21 @@ def row_is_wanted(
     alt: str,
     fmt: str,
     unique_variants: set[str],
+    info: str = ".",
+    min_size: int | None = None,
 ) -> bool:
     """Will filter_VCF_to_BG_variants keep this row? Answered from the raw line.
 
     Everything that function decides *after* parsing is decidable *before* it, and doing it
     here rather than there is the difference between parsing thousands of rows and parsing
-    hundreds of thousands. The set kept is a superset of what it goes on to select, so the
-    end result is identical - this only stops rows being parsed to be thrown away.
+    hundreds of thousands. Without min_size the set kept is a superset of what it goes on
+    to select, so the end result is identical - this only stops rows being parsed to be
+    thrown away.
+
+    With min_size it also discards the placeholder rows of a reference-confidence file
+    that filter_VCF_to_BG_variants would keep for their symbolic ALT but that no reader
+    can use. See placeholder_row_carries_no_evidence for the rule and why the result is
+    still identical.
 
     Why it matters: read_vcf's interval test keeps anything within 500kb of a database
     position, which is sparse for a genotyping array but dense for a jointly called cohort.
@@ -1817,18 +1883,25 @@ def row_is_wanted(
         alt (str): ALT field.
         fmt (str): FORMAT field.
         unique_variants (set[str]): Database loci as 'chrom:pos'.
+        info (str): INFO field. Only read when min_size is given.
+        min_size (int | None): The run's --min_size. None keeps every row with a
+            symbolic ALT, which is what every caller written before it gets.
 
     Returns:
         bool: True if the row can still be needed once the frame is parsed.
     """
-    return (
+    if (
         f"{chrom}:{pos}" in unique_variants
         or len(ref) > 50
         or len(alt) > 50
-        or "<" in alt
-        or ">" in alt
         or (chrom == "9" and "PS" in fmt)
-    )
+    ):
+        return True
+    if "<" not in alt and ">" not in alt:
+        return False
+    if min_size is None:
+        return True
+    return not placeholder_row_carries_no_evidence(ref, alt, info, fmt, min_size)
 
 
 def read_vcf(
@@ -1836,6 +1909,7 @@ def read_vcf(
     intervals: dict[str, list[Interval]],
     unique_variants: set[str] | None = None,
     ploidy_scan: PloidyScan | None = None,
+    min_size: int | None = None,
 ) -> pl.DataFrame:
     """Stream a VCF, keep only relevant lines, return as Polars DataFrame.
     read a VCF file using polars while preserving the header and sample names.
@@ -1865,6 +1939,9 @@ def read_vcf(
         ploidy_scan (PloidyScan | None): Collects constitutional haploidy evidence as the
             file goes past, before either filter can discard it. None skips the scan
             entirely, which is what every caller written before it did.
+        min_size (int | None): The run's --min_size, passed to row_is_wanted so that
+            placeholder rows no reader can use are not parsed. None keeps them all.
+            Ignored without unique_variants.
 
     Returns:
         pl.DataFrame: DataFrame containing the VCF data."""
@@ -1938,6 +2015,8 @@ def read_vcf(
                 # so an empty string is the right answer rather than an IndexError.
                 fields[8] if len(fields) > 8 else "",
                 unique_variants,
+                fields[7] if len(fields) > 7 else ".",
+                min_size,
             ):
                 continue
             rows.append(line)
