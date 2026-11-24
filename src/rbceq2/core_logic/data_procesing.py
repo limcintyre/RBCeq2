@@ -2080,6 +2080,69 @@ def warn_if_reference_rests_on_weak_blocks(
     return bg
 
 
+@apply_to_dict_values
+def warn_if_uncalled_loci_led_to_no_refusal(
+    bg: BloodGroup,
+    no_data_loci: frozenset[str],
+    loci_by_type: dict[str, dict[str, frozenset[int]]],
+    reference_alleles: dict[str, Allele],
+) -> BloodGroup:
+    """Say, once per blood group, that uncalled loci left its result standing.
+
+    Strict mode refuses a reference slot only where the reference allele itself
+    depends on an uncalled locus. An uncalled locus that defines some other allele
+    refuses nothing: that allele is simply not raised, and the group is reported
+    from what was called, as though the allele were known to be absent. A strict
+    run says so, because its reader is relying on reference and named alleles
+    alike being established by the input. Nothing is changed.
+
+    Loci behind a refusal this group did receive are left out: the result already
+    shows an unnamed slot for them. One warning per sample and blood group, giving
+    the number of loci; the loci go to the debug log.
+
+    Args:
+        bg (BloodGroup): The sample's blood group after the strict fallback step,
+            returned unchanged.
+        no_data_loci (frozenset[str]): Explicitly uncalled 'chrom:pos' keys.
+        loci_by_type (dict[str, dict[str, frozenset[int]]]): Blood group type ->
+            chromosome -> database positions.
+        reference_alleles (dict[str, Allele]): Curated reference definitions.
+
+    Returns:
+        BloodGroup: The blood group, unchanged.
+    """
+    uncalled = sorted(
+        (chrom, pos)
+        for chrom, positions in loci_by_type.get(bg.type, {}).items()
+        for pos in positions
+        if f"{chrom}:{pos}" in no_data_loci
+    )
+    reference = reference_alleles.get(bg.type)
+    if reference is not None and bg.filtered_out.get(
+        "reference_fallback_blocked_by_no_data"
+    ):
+        behind_refusal = {
+            token.split("_")[0] for token in reference.defining_variants
+        }
+        uncalled = [
+            (chrom, pos) for chrom, pos in uncalled
+            if f"{chrom}:{pos}" not in behind_refusal
+        ]
+    if not uncalled:
+        return bg
+    logger.warning(
+        f"{len(uncalled)} database position/s are uncalled and strict mode refused "
+        f"nothing because of them. Sample: {bg.sample}, BG: {bg.type}. An allele "
+        "defined at one of them is neither confirmed nor excluded by this input. "
+        "The positions are in the debug log."
+    )
+    logger.debug(
+        f"Uncalled loci without a refusal: Sample: {bg.sample}, BG: {bg.type}; "
+        + "; ".join(f"{chrom}:{pos}" for chrom, pos in uncalled)
+    )
+    return bg
+
+
 def explicit_no_data_loci(vcf: VCF) -> frozenset[str]:
     """Collect explicitly uncalled loci without interpreting absent rows.
 

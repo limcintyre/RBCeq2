@@ -711,6 +711,10 @@ def find_hits(
             res, weak_reference_loci=vcf.weak_reference_loci,
             loci_by_type=db.loci_by_type,
         )
+        res = dp.warn_if_uncalled_loci_led_to_no_refusal(
+            res, no_data_loci=no_data_loci, loci_by_type=db.loci_by_type,
+            reference_alleles=db.reference_alleles,
+        )
 
     # Taken before the FUT1/FUT2 exchange below, which copies each group's
     # genotypes into the other's for reporting.
