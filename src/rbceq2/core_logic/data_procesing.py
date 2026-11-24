@@ -17,6 +17,8 @@ from rbceq2.core_logic.constants import (
     SYNTHESISED_HOM_REF_GT,
     NOVEL_DELETION_SLOT,
     UNDETERMINED_SLOT,
+    WEAK_REFERENCE_DEPTH,
+    WEAK_REFERENCE_GQ,
 )
 from rbceq2.core_logic.filter_semantics import filter_excludes_allele
 from rbceq2.core_logic.utils import (
@@ -2016,6 +2018,65 @@ def get_genotypes(
         # it has always been, which becomes 'Undetermined/Undetermined' downstream.
         bg.genotypes = list(bg.single_slot_genotypes)
 
+    return bg
+
+
+@apply_to_dict_values
+def warn_if_reference_rests_on_weak_blocks(
+    bg: BloodGroup,
+    weak_reference_loci: dict[str, tuple[int | None, int | None]],
+    loci_by_type: dict[str, dict[str, frozenset[int]]],
+) -> BloodGroup:
+    """Say, once per blood group, that some of its reference evidence is thin.
+
+    A reference block is read as a measured reference call whatever its depth or
+    genotype quality; quality is the caller's to judge and reaches this tool
+    through the genotype and FILTER. Strict mode promises that reference is not
+    reported where the input fails to establish it, so a strict run says where the
+    reference it accepted came from blocks with little behind them. Nothing is
+    changed: no allele is removed and no slot is refused.
+
+    One warning per sample and blood group, giving the number of database loci and
+    not the loci, which would be hundreds of lines on a low-coverage sample. The
+    loci and their values go to the debug log.
+
+    Args:
+        bg (BloodGroup): The sample's blood group, returned unchanged.
+        weak_reference_loci (dict[str, tuple[int | None, int | None]]): 'chrom:pos'
+            of each database locus taken as reference from a low-evidence block,
+            with the depth and genotype quality the block states.
+        loci_by_type (dict[str, dict[str, frozenset[int]]]): Blood group type ->
+            chromosome -> database positions.
+
+    Returns:
+        BloodGroup: The blood group, unchanged.
+    """
+    found = sorted(
+        (chrom, pos)
+        for chrom, positions in loci_by_type.get(bg.type, {}).items()
+        for pos in positions
+        if f"{chrom}:{pos}" in weak_reference_loci
+    )
+    if not found:
+        return bg
+    logger.warning(
+        f"Reference at {len(found)} database position/s rests on reference blocks "
+        f"with depth under {WEAK_REFERENCE_DEPTH} or genotype quality under "
+        f"{WEAK_REFERENCE_GQ}. Sample: {bg.sample}, BG: {bg.type}. Strict mode read "
+        "them as measured reference calls. The positions are in the debug log."
+    )
+    described = []
+    for chrom, pos in found:
+        depth, quality = weak_reference_loci[f"{chrom}:{pos}"]
+        described.append(
+            f"{chrom}:{pos} depth="
+            f"{'.' if depth is None else depth} GQ="
+            f"{'.' if quality is None else quality}"
+        )
+    logger.debug(
+        f"Weak reference blocks: Sample: {bg.sample}, BG: {bg.type}; "
+        + "; ".join(described)
+    )
     return bg
 
 

@@ -14,6 +14,8 @@ from rbceq2.core_logic.constants import (
     HOM_REF_GTS,
     LANE,
     PAR,
+    WEAK_REFERENCE_DEPTH,
+    WEAK_REFERENCE_GQ,
 )
 from rbceq2.core_logic.filter_semantics import (
     FILTER_VALUE_SEPARATOR,
@@ -228,6 +230,56 @@ def _validate_sample_gts(frame: pd.DataFrame, *, context: str) -> None:
         n_alts = len(alt.split(",")) if isinstance(alt, str) and alt not in ("", ".") else 0
         GT = sample_field.split(":", 1)[0] if isinstance(sample_field, str) else ""
         _require_valid_gt(GT, n_alts, context=f"{context}; locus={chrom}:{pos}")
+
+
+def block_depth_and_quality(
+    format_field: str, sample_field: str
+) -> tuple[int | None, int | None]:
+    """Read the depth and genotype quality a reference block states, if any.
+
+    Depth is the block's minimum depth where it gives one, otherwise its depth. A
+    key that is absent, or whose value is missing or not a whole number, reads as
+    None: the block makes no statement, and none is invented for it.
+
+    Args:
+        format_field (str): The row's FORMAT value.
+        sample_field (str): The row's sample value.
+
+    Returns:
+        tuple[int | None, int | None]: Depth and genotype quality.
+
+    Example:
+        >>> block_depth_and_quality("GT:GQ:MIN_DP:PL", "0/0:6:2:0,6,59")
+        (2, 6)
+        >>> block_depth_and_quality("GT:DP", "0/0:.")
+        (None, None)
+    """
+    values = dict(zip(str(format_field).split(":"), str(sample_field).split(":")))
+
+    def whole_number(key: str) -> int | None:
+        value = values.get(key, "")
+        return int(value) if value.isdigit() else None
+
+    depth = whole_number("MIN_DP")
+    if depth is None:
+        depth = whole_number("DP")
+    return depth, whole_number("GQ")
+
+
+def block_is_weak_reference(depth: int | None, quality: int | None) -> bool:
+    """Is either stated value below the level a strict-mode warning reports?
+
+    Args:
+        depth (int | None): Depth the block states, if any.
+        quality (int | None): Genotype quality the block states, if any.
+
+    Returns:
+        bool: True if depth is under WEAK_REFERENCE_DEPTH or quality is under
+        WEAK_REFERENCE_GQ. A value the block does not state is not weak.
+    """
+    return (depth is not None and depth < WEAK_REFERENCE_DEPTH) or (
+        quality is not None and quality < WEAK_REFERENCE_GQ
+    )
 
 
 def gt_of(sample_field: str) -> str:
@@ -648,6 +700,10 @@ class VCF:
         no_filter (bool):
             Whether the run ignores FILTER. Read only when projecting reference
             blocks; see project_gvcf_blocks.
+        weak_reference_loci (dict[str, tuple[int | None, int | None]]):
+            'chrom:pos' of each database locus taken as reference from a block
+            whose depth or genotype quality is low, with those two values. For
+            a strict-mode warning only; no result depends on it.
     """
 
     input_vcf: pl.DataFrame | pd.DataFrame
@@ -667,6 +723,9 @@ class VCF:
         init=False, default_factory=list
     )
     no_filter: bool = False
+    weak_reference_loci: dict[str, tuple[int | None, int | None]] = field(
+        init=False, default_factory=dict
+    )
 
     def __post_init__(self):
         """Handle initialization after data class creation."""
@@ -730,6 +789,10 @@ class VCF:
         its FILTER value, and the native row is unchanged in
         gvcf_block_sources. Nothing is discarded when the run ignores FILTER.
 
+        A reference block that is kept is a measured reference call whatever its
+        depth or genotype quality. Where either is low the loci it covers are
+        noted in weak_reference_loci, which a strict run reports in a warning.
+
         Raises:
             BeyondLogicError: If a block has malformed bounds, unsupported GT,
                 or overlapping evidence that cannot be collapsed identically.
@@ -763,6 +826,7 @@ class VCF:
         projected = {}
         source_rows = []
         unclassified: set[str] = set()
+        weak_loci: dict[str, tuple[int | None, int | None]] = {}
         for row, end in blocks:
             chrom, start = str(row["CHROM"]), int(row["POS"])
             gt = gt_of(row["SAMPLE"])
@@ -780,6 +844,11 @@ class VCF:
             if set(calls) == {"0"} and not self.no_filter:
                 discarded, unknown = filter_excludes_allele(str(row["FILTER"]))
                 unclassified.update(unknown)
+            weak = None
+            if set(calls) == {"0"} and not discarded:
+                stated = block_depth_and_quality(row["FORMAT"], row["SAMPLE"])
+                if block_is_weak_reference(*stated):
+                    weak = stated
             positions = targets.get(chrom, [])
             covered = positions[
                 bisect_left(positions, start):bisect_right(positions, end)
@@ -816,6 +885,8 @@ class VCF:
                         raised_by="VCF/ambiguous_gVCF_block_overlap",
                     )
                 projected[key] = projection
+                if weak is not None:
+                    weak_loci[f"{chrom}:{pos}"] = weak
                 logger.debug(
                     f"VCF/gVCF_block_target sample={self.sample}; "
                     f"source={chrom}:{start}-{end}; "
@@ -845,6 +916,7 @@ class VCF:
             columns=list(self.df.columns) + ["_gvcf_block"]
         )
         self.gvcf_block_sources = source_rows
+        self.weak_reference_loci = weak_loci
 
     def _create_phase_sets(self) -> None:
         """Parses the VCF DataFrame to find phased variants and stores their

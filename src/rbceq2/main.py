@@ -706,6 +706,11 @@ def find_hits(
             selected_sv_filters=selected_sv_filters,
         ))
     res = strict_reference_fallback(res)
+    if getattr(args, "strict", False):
+        res = dp.warn_if_reference_rests_on_weak_blocks(
+            res, weak_reference_loci=vcf.weak_reference_loci,
+            loci_by_type=db.loci_by_type,
+        )
 
     # Taken before the FUT1/FUT2 exchange below, which copies each group's
     # genotypes into the other's for reporting.

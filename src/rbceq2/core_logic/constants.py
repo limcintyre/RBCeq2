@@ -611,6 +611,13 @@ LANE = {  # definition of lane has expanded to include any position that is impl
     },
 }
 
+WEAK_REFERENCE_DEPTH = 5
+WEAK_REFERENCE_GQ = 5
+"""A reference block with depth or genotype quality below these is still read as a
+measured reference call. Nothing is decided by them. Under --strict they pick out the
+database loci named in a warning, one per sample and blood group, so that a reader
+relying on strict mode knows where its reference evidence is thin."""
+
 HAPLOID_SECOND_SLOT = "-"
 """Written in the second slot of a genotype where the sample has one chromosome, ie
 'XK*N.03/-'. Not an allele and never matched against the database - it is the absence of
