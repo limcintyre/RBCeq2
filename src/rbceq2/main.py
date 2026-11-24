@@ -487,6 +487,7 @@ def find_hits(
             vcf.stem,
             args.reference_genome,
             ploidy_scan.for_sample("SAMPLE"),
+            no_filter=args.no_filter,
         )
     else:
         # Split out of a cohort, so the scan was done once in main over the whole file.
@@ -497,6 +498,7 @@ def find_hits(
             vcf[-1],
             args.reference_genome,
             (haploid_by_sample or {}).get(vcf[-1]),
+            no_filter=args.no_filter,
         )
     reader = SvReader(df=vcf.df, min_size=args.min_size)
     events = list(reader.events())

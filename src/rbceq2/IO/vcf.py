@@ -15,7 +15,10 @@ from rbceq2.core_logic.constants import (
     LANE,
     PAR,
 )
-from rbceq2.core_logic.filter_semantics import FILTER_VALUE_SEPARATOR
+from rbceq2.core_logic.filter_semantics import (
+    FILTER_VALUE_SEPARATOR,
+    filter_excludes_allele,
+)
 from rbceq2.core_logic.large_variants import untyped_row_can_emit_event
 from rbceq2.core_logic.utils import BeyondLogicError
 from rbceq2.IO.encoders import VariantEncoderFactory
@@ -642,6 +645,9 @@ class VCF:
             Chromosome -> positions this sample's caller wrote a diploid GT at.
         gvcf_block_sources (list[dict[str, Any]]):
             Native block rows retained for audit without dataframe copies.
+        no_filter (bool):
+            Whether the run ignores FILTER. Read only when projecting reference
+            blocks; see project_gvcf_blocks.
     """
 
     input_vcf: pl.DataFrame | pd.DataFrame
@@ -660,6 +666,7 @@ class VCF:
     gvcf_block_sources: list[dict[str, Any]] = field(
         init=False, default_factory=list
     )
+    no_filter: bool = False
 
     def __post_init__(self):
         """Handle initialization after data class creation."""
@@ -712,6 +719,17 @@ class VCF:
         REF is N away from source POS. Overlapping evidence must match exactly;
         an explicit row overlapping a projection is refused rather than ranked.
 
+        A reference block whose FILTER the caller set to a value that doubts
+        this sample's call does not establish reference. It is projected with
+        its genotype read as missing, so every later stage treats the covered
+        loci exactly as it treats a block the caller wrote as uncalled: default
+        inference still falls back to reference, and strict inference refuses a
+        reference slot that depends on it. The same lookup decides this as for
+        a variant row, so PASS and an unset FILTER keep the block, and an
+        unrecognised value discards it and is named in a warning. The row keeps
+        its FILTER value, and the native row is unchanged in
+        gvcf_block_sources. Nothing is discarded when the run ignores FILTER.
+
         Raises:
             BeyondLogicError: If a block has malformed bounds, unsupported GT,
                 or overlapping evidence that cannot be collapsed identically.
@@ -744,6 +762,7 @@ class VCF:
         occupied = {(str(row["CHROM"]), int(row["POS"])) for row in ordinary}
         projected = {}
         source_rows = []
+        unclassified: set[str] = set()
         for row, end in blocks:
             chrom, start = str(row["CHROM"]), int(row["POS"])
             gt = gt_of(row["SAMPLE"])
@@ -757,6 +776,10 @@ class VCF:
                     raised_by="VCF/unsupported_gVCF_block_GT",
                 )
             source_rows.append(dict(row))
+            discarded = False
+            if set(calls) == {"0"} and not self.no_filter:
+                discarded, unknown = filter_excludes_allele(str(row["FILTER"]))
+                unclassified.update(unknown)
             positions = targets.get(chrom, [])
             covered = positions[
                 bisect_left(positions, start):bisect_right(positions, end)
@@ -776,6 +799,10 @@ class VCF:
                     item for item in str(row["INFO"]).split(";")
                     if not item.startswith("END=")
                 ) or "."
+                if discarded:
+                    fields = str(row["SAMPLE"]).split(":")
+                    fields[0] = fields[0].replace("0", MISSING_FIELD)
+                    projection["SAMPLE"] = ":".join(fields)
                 projection["_gvcf_block"] = True
                 previous = projected.get(key)
                 if key in occupied or (
@@ -796,6 +823,21 @@ class VCF:
                     f"FILTER={row['FILTER']}; FORMAT={row['FORMAT']}; "
                     f"SAMPLE={row['SAMPLE']}"
                 )
+                if discarded:
+                    logger.debug(
+                        f"VCF/gVCF_block_reference_not_established "
+                        f"sample={self.sample}; source={chrom}:{start}-{end}; "
+                        f"target={chrom}:{pos}; FILTER={row['FILTER']}; "
+                        f"GT={gt} read as "
+                        f"{gt.replace('0', MISSING_FIELD)}"
+                    )
+        for value in sorted(unclassified):
+            logger.warning(
+                f"FILTER value '{value}' on a reference block is not in "
+                f"filter_values.tsv, so it was read as a reason not to take the "
+                f"block as reference. Sample: {self.sample}. If it does not mean "
+                "the call is doubtful, classify it there."
+            )
         for row in ordinary:
             row["_gvcf_block"] = False
         self.df = pd.DataFrame(
