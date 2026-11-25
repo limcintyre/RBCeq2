@@ -12,7 +12,7 @@ import argparse
 from rbceq2.core_logic.constants import DB_VERSION, VERSION, AlleleState, GENOMIC_TO_TRANSCRIPT_GRCh37, GENOMIC_TO_TRANSCRIPT_GRCh38
 from rbceq2.IO.validation import validate_vcf
 
-from rbceq2.core_logic.utils import collapse_variant
+from rbceq2.core_logic.utils import Zygosity, collapse_variant
 
 
 def configure_logging(args: argparse.Namespace) -> str:
@@ -160,6 +160,89 @@ def reference_coding(variant: str, ref_genome: str) -> str | None:
     if not variant.endswith("_ref"):
         return None
     return _reference_coding_by_position(ref_genome).get(variant.split("_")[0])
+
+
+def format_unused_variants(bg: Any, ref: str) -> str:
+    """One cell of the unused-variants table: a blood group's unused variants.
+
+    An entry is the line the debug trace prints under 'Vars_unused:' for the same
+    variant, followed by the FILTER value the trace prints under
+    'Vars_unused_FILTERs:', so an entry can be found in the log by its first three
+    fields:
+
+        1:42830901_C_T : c.219C>T : Heterozygous : PASS
+
+    The fields are the variant as the trace writes it (a long allele is collapsed
+    to type and length), the coding annotation, the zygosity, and FILTER. '(None)'
+    means the database has no coding annotation for this exact change. Where a
+    genotype could not be read the third field is the genotype as the input wrote
+    it, as in the trace.
+
+    Entries are in the order of the debug trace and are joined by a comma, the
+    separator of the genotype table. A position the caller left uncalled is not a
+    variant the sample carries and is left out: those are reported by the no-call
+    summary, the strict warnings and the debug trace. That is decided by zygosity,
+    not by how the input spells an uncalled row.
+
+    No field holds a comma today. FILTER is the one that could, because the VCF
+    specification forbids only whitespace and semicolons in a FILTER code, so a
+    comma inside an entry is written '%2C', the specification's own encoding.
+
+    Args:
+        bg (BloodGroup): A blood group after record_unused_variants.
+        ref (str): 'GRCh37' or 'GRCh38', which selects the coding annotations.
+
+    Returns:
+        str: The entries joined by ','; an empty string when the group has no
+        called unused variant.
+
+    Example:
+        unused_pool    -> {'1:42830901_C_T': 'Heterozygous',
+                           '1:42830950_C_<NON_REF>': 'No_data'}
+        unused_filters -> {'1:42830901_C_T': 'PASS',
+                           '1:42830950_C_<NON_REF>': '.'}
+        returns        -> '1:42830901_C_T : c.219C>T : Heterozygous : PASS'
+    """
+    transcripts = (
+        GENOMIC_TO_TRANSCRIPT_GRCh37
+        if ref == "GRCh37"
+        else GENOMIC_TO_TRANSCRIPT_GRCh38
+    )
+    entries = []
+    for variant, zygosity in sorted(bg.unused_pool.items()):
+        if zygosity == Zygosity.NO_DATA:
+            continue
+        coding = transcripts.get(variant)
+        if coding is None:
+            coding = reference_coding(variant, ref) or "(None)"
+        entry = " : ".join(
+            [
+                collapse_variant(variant),
+                coding,
+                str(zygosity),
+                str(bg.unused_pool_filters.get(variant, ".")),
+            ]
+        )
+        entries.append(entry.replace(",", "%2C"))
+    return ",".join(entries)
+
+
+def unused_variants_row(bgs: dict[str, Any], ref: str) -> dict[str, str]:
+    """One sample's row of the unused-variants table.
+
+    Every blood group the sample was reported for gets a cell, so the table has
+    the columns of the genotype table. A group with nothing to list gets an empty
+    cell rather than no cell.
+
+    Args:
+        bgs (dict[str, BloodGroup]): The sample's blood groups by name, as
+            find_hits returns them.
+        ref (str): 'GRCh37' or 'GRCh38'.
+
+    Returns:
+        dict[str, str]: Blood group name -> cell, see format_unused_variants.
+    """
+    return {name: format_unused_variants(bg, ref) for name, bg in bgs.items()}
 
 
 def record_filtered_data(results: tuple[Any], ref: str) -> None:

@@ -43,6 +43,7 @@ from rbceq2.IO.record_data import (
     report_no_call_summary,
     save_df,
     stamps,
+    unused_variants_row,
 )
 from rbceq2.IO.vcf import (
     VCF,
@@ -175,6 +176,15 @@ def parse_args(args: list[str]) -> argparse.Namespace:
         ),
         default=False,
     )
+    parser.add_argument(
+        "--unused_variants",
+        action="store_true",
+        help=(
+            "Write a fourth table, <out>_unused_variants.tsv: per sample and blood "
+            "group, the called variants at database positions that were not used"
+        ),
+        default=False,
+    )
 
     return parser.parse_args(args)
 
@@ -255,6 +265,8 @@ def main():
     dfs_geno = {}
     dfs_pheno_numeric = {}
     dfs_pheno_alphanumeric = {}
+    # Filled only with --unused_variants; the three tables above never read it.
+    dfs_unused = {}
     # (blood group, variant) -> samples where the caller made no call there
     no_calls: dict[tuple[str, str], set[str]] = defaultdict(set)
     failures: list[SampleFailure] = []
@@ -282,6 +294,10 @@ def main():
                 dfs_geno[sample] = genos
                 dfs_pheno_numeric[sample] = numeric_phenos
                 dfs_pheno_alphanumeric[sample] = alphanumeric_phenos
+                if args.unused_variants:
+                    dfs_unused[sample] = unused_variants_row(
+                        bgs, args.reference_genome
+                    )
                 for bg_name, bg in bgs.items():
                     for variant, zygosity in bg.variant_pool.items():
                         if zygosity == Zygosity.NO_DATA:
@@ -312,6 +328,11 @@ def main():
         dfs_pheno_alphanumeric, orient="index"
     ).sort_index()
     save_df(df_pheno_alpha, f"{args.out}_pheno_alphanumeric.tsv", UUID)
+    if args.unused_variants:
+        # Same samples, same sort and same writer as the three tables above, so
+        # the four files line up row for row and column for column.
+        df_unused = pd.DataFrame.from_dict(dfs_unused, orient="index").sort_index()
+        save_df(df_unused, f"{args.out}_unused_variants.tsv", UUID)
     if args.PDFs:
         generate_all_reports(df_geno, df_pheno_alpha, df_pheno_numeric, args.out, UUID)
 
@@ -539,6 +560,10 @@ def find_hits(
     )
     res = dp.raw_results(db, vcf, excluded, var_map, matches)
     res = dp.make_blood_groups(res, vcf.sample)
+    # The unused-variant collector feeds the debug trace and the optional
+    # unused-variants table. It writes only the unused pools, which no inference
+    # stage reads, so switching it on cannot change a result.
+    collect_unused = args.debug or getattr(args, "unused_variants", False)
 
     pipe: list[Callable] = [
         partial(
@@ -565,7 +590,7 @@ def find_hits(
                     selected_sv_filters=selected_sv_filters,
                 )
             ]
-            if args.debug
+            if collect_unused
             else []
         ),
         partial(
@@ -694,7 +719,7 @@ def find_hits(
 
     groups_before_refs = set(res)
     res = dp.add_refs(db, res, excluded, vcf)
-    if args.debug:
+    if collect_unused:
         # Late groups missed the pipeline's diagnostic evidence collector.
         # Show their raw no-call observations beside strict exclusions.
         late_groups = {

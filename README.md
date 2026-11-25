@@ -49,6 +49,7 @@ Use `rbceq2 --help` for all current options. Useful switches include:
 | `--strict` | Refuse unsupported reference fallback at explicitly missing defining genotypes in VCF or gVCF. |
 | `--validate` | Run additional VCF format checks. Basic input checks always run. |
 | `--PDFs` | Generate per-sample PDF reports. |
+| `--unused_variants` | Also write `result_unused_variants.tsv`, described under Outputs. Off by default. |
 | `--min_size` | Minimum indel/SV size for fuzzy structural matching; default 10. |
 | `--processes` | Worker processes; default 1. Large input loading also uses memory. |
 
@@ -194,6 +195,23 @@ Neither is a database allele.
 Genotype alternatives are comma-separated. Phenotype alternatives are listed
 independently and can be deduplicated, so entries must not be joined by position
 between files. A slash can be part of a phenotype name.
+
+### Unused variants table
+
+`--unused_variants` adds `result_unused_variants.tsv`, with the rows and columns of
+the genotype table. A cell lists the variants the sample was called with at that
+blood group's database positions that the result did not use, comma-separated, in
+the order of the `Vars_unused` section of the `--debug` log:
+
+`1:42830901_C_T : c.219C>T : Heterozygous : PASS`
+
+The fields are the variant (a long allele is shown as type and length), its coding
+annotation, its zygosity and its FILTER value. `(None)` means the database has no
+coding annotation for that exact change. A comma inside a FILTER value is written
+`%2C`. Positions the caller left uncalled are not listed; see the no-call summary,
+the strict warnings and the debug log for those. An empty cell means no called
+variant went unused, not that every position was called. The table does not need
+`--debug` and does not change the other three tables.
 
 Malformed retained GTs fail the affected sample and are reported with a named error;
 the other samples in a cohort or directory can continue. Shared header/FORMAT

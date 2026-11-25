@@ -917,7 +917,8 @@ def record_unused_variants(
 ) -> BloodGroup:
     """Collect the variants at this blood group's loci that the pool does not hold.
 
-    Diagnostic only. Nothing downstream reads what this writes; it exists so the debug
+    Diagnostic only. No inference stage reads what this writes; it is reported by the
+    debug trace and, when asked for, by the unused-variants table. It exists so the debug
     trace can answer a question it currently cannot. When every allele a blood group had
     is discarded the variant pool comes out empty, and the trace then shows no variants
     at all - indistinguishable from a sample that was wildtype at every locus. Reading
