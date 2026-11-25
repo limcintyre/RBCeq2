@@ -111,6 +111,15 @@ can be retained; call-correctness failures and unrecognized values can exclude.
 Unrecognized values are named in warnings. `--no_filter` bypasses this FILTER-based
 exclusion, while genotype validity and inference rules remain active.
 
+A gVCF reference block is read for its genotype and its FILTER value only. Its
+depth and genotype quality decide nothing: a `0/0` block is a reference call
+however little is behind it, so a position the caller could not call must be
+written as a missing genotype. If a reference block carries a FILTER value that
+would exclude a variant call, it does not establish reference at the database loci
+it covers and is read there as a no-call; `PASS`, absent filtering and values
+unrelated to call correctness leave it a reference call. `--no_filter` bypasses
+this too.
+
 A no-call such as `.`, `./.`, or a partial missing GT becomes `NO_DATA` and alleles
 requiring that uncalled variant are excluded by name. All nonmissing indices must
 still be valid for the row.
@@ -130,6 +139,17 @@ Explicit missing genotypes remain `NO_DATA` in both modes and do not generate
 missing genotype at a required defining site becomes `Undetermined`;
 independently supported slots are retained. This rule remains active with
 `--no_filter`.
+
+**Strict mode warns where the evidence it accepted is thin or incomplete.** Two
+warnings are logged, each once per sample and blood group with a count of database
+loci; the loci themselves are in the debug log. Neither changes a result.
+
+- Reference taken from a gVCF reference block with depth under 5 or genotype
+  quality under 5. The block is still read as a measured reference call.
+- Database loci that the input leaves uncalled and that led to no refusal. Strict
+  mode refuses a reference slot only where the reference allele itself depends on
+  an uncalled locus. An allele defined at another uncalled locus is neither
+  confirmed nor excluded, and the blood group is reported from what was called.
 
 **Missing genotypes have different possible origins.** A cohort merge can insert
 `./.` when a sample's input file has no record at a site. Such an entry does not
@@ -185,7 +205,7 @@ be reviewed even when some result files were written.
 `--PDFs` writes reports to `<output prefix>_PDFs/`. Each report preserves the exact
 sample identity used in the TSVs, including suffixes and letter case. 
 
-## Database v2.5.1
+## Database v2.5.2
 
 The packaged [db.tsv](src/rbceq2/resources/db.tsv) is the source of allele definitions
 used by inference. It is curated against ISBT definitions and includes explicit
