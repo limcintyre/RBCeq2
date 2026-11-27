@@ -145,12 +145,25 @@ class TestCell(unittest.TestCase):
                 )
                 self.assertEqual(format_unused_variants(bg, "GRCh38"), expected)
 
-    def test_reference_token_takes_its_coding_from_the_alternate(self):
-        token = "18:45739554_ref"
-        bg = group({token: Zygosity.HOM}, {token: "not read - reference token"})
+    def test_reference_token_is_not_listed(self):
+        """It states the reference at a position, not a variant the sample has."""
+        for token in ("18:45739554_ref", "4:143997559_ref"):
+            for zygosity in (Zygosity.HOM, Zygosity.HET, Zygosity.HEM):
+                with self.subTest(token=token, zygosity=zygosity):
+                    bg = group(
+                        {token: zygosity}, {token: "not read - reference token"}
+                    )
+                    self.assertEqual(format_unused_variants(bg, "GRCh38"), "")
+
+    def test_reference_token_does_not_hide_a_variant_beside_it(self):
+        reference = "22:42693843_ref"
+        bg = group(
+            {reference: Zygosity.HET, MODIFIER: Zygosity.HET},
+            {reference: "not read - reference token", MODIFIER: "PASS"},
+        )
         self.assertEqual(
             format_unused_variants(bg, "GRCh38"),
-            "18:45739554_ref : c.838G : Homozygous : not read - reference token",
+            "22:42693843_T_C : c.109A>G : Heterozygous : PASS",
         )
 
     def test_long_allele_is_collapsed_as_in_the_trace(self):
@@ -352,6 +365,16 @@ class TestPipeline(unittest.TestCase):
             Zygosity.NO_DATA, result[4]["A4GALT"].unused_pool.values()
         )
         self.assertEqual(unused_variants_row(result[4], "GRCh38")["A4GALT"], "")
+
+    def test_reference_token_in_the_pool_is_not_listed(self):
+        """GYPB is given a reference token that no allele uses."""
+        groups = self.infer(row("G"), "--unused_variants")[4]
+        self.assertEqual(
+            groups["GYPB"].unused_pool, {"4:143997559_ref": Zygosity.HOM}
+        )
+        cells = unused_variants_row(groups, "GRCh38")
+        self.assertEqual(cells["GYPB"], "")
+        self.assertNotIn("_ref", "".join(cells.values()))
 
     def test_without_either_flag_nothing_is_collected(self):
         groups = self.infer(row("C", "LowQual") + ANTITHETICAL_ROW)[4]

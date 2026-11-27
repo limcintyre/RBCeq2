@@ -209,9 +209,11 @@ The fields are the variant (a long allele is shown as type and length), its codi
 annotation, its zygosity and its FILTER value. `(None)` means the database has no
 coding annotation for that exact change. A comma inside a FILTER value is written
 `%2C`. Positions the caller left uncalled are not listed; see the no-call summary,
-the strict warnings and the debug log for those. An empty cell means no called
-variant went unused, not that every position was called. The table does not need
-`--debug` and does not change the other three tables.
+the strict warnings and the debug log for those. Reference tokens (`_ref`), which
+the debug log lists in that section, are not listed either: they state the
+reference at a position, not a variant. An empty cell means no called variant went
+unused, not that every position was called. The table does not need `--debug` and
+does not change the other three tables.
 
 Malformed retained GTs fail the affected sample and are reported with a named error;
 the other samples in a cohort or directory can continue. Shared header/FORMAT

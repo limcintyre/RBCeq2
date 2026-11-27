@@ -184,6 +184,10 @@ def format_unused_variants(bg: Any, ref: str) -> str:
     summary, the strict warnings and the debug trace. That is decided by zygosity,
     not by how the input spells an uncalled row.
 
+    A reference token ('_ref') is left out too. It states that the sample has the
+    reference at a position, which is not a variant the sample carries. The debug
+    trace still lists it under 'Vars_unused:'; this table does not.
+
     No field holds a comma today. FILTER is the one that could, because the VCF
     specification forbids only whitespace and semicolons in a FILTER code, so a
     comma inside an entry is written '%2C', the specification's own encoding.
@@ -198,9 +202,11 @@ def format_unused_variants(bg: Any, ref: str) -> str:
 
     Example:
         unused_pool    -> {'1:42830901_C_T': 'Heterozygous',
-                           '1:42830950_C_<NON_REF>': 'No_data'}
+                           '1:42830950_C_<NON_REF>': 'No_data',
+                           '4:143997559_ref': 'Homozygous'}
         unused_filters -> {'1:42830901_C_T': 'PASS',
-                           '1:42830950_C_<NON_REF>': '.'}
+                           '1:42830950_C_<NON_REF>': '.',
+                           '4:143997559_ref': 'not read - reference token'}
         returns        -> '1:42830901_C_T : c.219C>T : Heterozygous : PASS'
     """
     transcripts = (
@@ -210,15 +216,12 @@ def format_unused_variants(bg: Any, ref: str) -> str:
     )
     entries = []
     for variant, zygosity in sorted(bg.unused_pool.items()):
-        if zygosity == Zygosity.NO_DATA:
+        if zygosity == Zygosity.NO_DATA or variant.endswith("_ref"):
             continue
-        coding = transcripts.get(variant)
-        if coding is None:
-            coding = reference_coding(variant, ref) or "(None)"
         entry = " : ".join(
             [
                 collapse_variant(variant),
-                coding,
+                transcripts.get(variant, "(None)"),
                 str(zygosity),
                 str(bg.unused_pool_filters.get(variant, ".")),
             ]
