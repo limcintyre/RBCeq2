@@ -807,6 +807,12 @@ class AlphaNumericAntigenRHD(AlphaNumericAntigen):
 
         return 1  # Normal
 
+    @property
+    def name(self) -> str:
+        """Preserve the elution modifier when reporting an expressed RHD antigen."""
+        if self.expressed and self.given_name.endswith("+el"):
+            return self.given_name
+        return super().name
 
 class NumericAntigenRHD(NumericAntigen):
     def _is_weak(self) -> bool:
