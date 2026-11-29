@@ -1035,7 +1035,7 @@ RHD_ANT_MAP = {
 # Assembly: GRCh37
 # Generated from ISBT Blood Group Database API
 # Format: {'chrom:pos_ref_alt': 'c.XXX'}
-# Total variants: 1620
+# Total mappings: 1750
 
 GENOMIC_TO_TRANSCRIPT_GRCh37 = {
     "1:3691528_A_G": "c.-75-335A>G",
@@ -2763,13 +2763,38 @@ GENOMIC_TO_TRANSCRIPT_GRCh37 = {
     "5:52358757_G_A": "c.1600G>A",
     "6:74493432_A_C": "c.2108C",
     "6:74493432_ref": "c.2108C>A",
+    "18:43310287_T_G": "c.2T>G",
+    "18:43311039_T_C": "c.211T>C",
+    "18:43314256_G_A": "c.359G>A",
+    "18:43314280_T_C": "c.383T>C",
+    "18:43319207_C_A": "c.743C>A",
+    "18:43319610_T_G": "c.929T>G",
+    "18:43329807_C_CA": "c.1067dupA",
+    "18:43329859_AG_A": "c.1114del",
+    "1:159175499_G_A": "c.270G>A",
+    "1:25617151_AGTGCTTTGTCG_A": "c.361_371del",
+    "1:25648444_TTTCTGG_T": "c.1219_1224delTTCTGG",
+    "1:25701863_G_A": "c.1130C>T",
+    "1:25717267_C_T": "c.774G>A",
+    "1:25729163_G_A": "c.410C>T",
+    "1:25735323_C_A": "c.186G>T",
+    "1:25747230_G_C": "c.48C>G",
+    "2:127451451_G_A": "c.118G>A",
+    "2:127453664_A_C": "c.333A>C",
+    "2:220082504_C_T": "c.575G>A",
+    "19:5844537_A_G": "c.314C",
+    "19:5844649_G_A": "c.202T",
+    "9:136133506_A_G": "c.220C",
+    "9:136135237_A_G": "c.189C",
+    "9:136135238_T_C": "c.188G",
+    "9:136136770_A_C": "c.106G",
 }
 
 # Genomic to Transcript Variant Map
 # Assembly: GRCh38
 # Generated from ISBT Blood Group Database API
 # Format: {'chrom:pos_ref_alt': 'c.XXX'}
-# Total variants: 1620
+# Total mappings: 1746
 
 GENOMIC_TO_TRANSCRIPT_GRCh38 = {
     "1:3774964_A_G": "c.-75-335A>G",
@@ -4497,4 +4522,25 @@ GENOMIC_TO_TRANSCRIPT_GRCh38 = {
     "5:53062927_G_A": "c.1600G>A",
     "6:73783709_A_C": "c.2108C",
     "6:73783709_ref": "c.2108C>A",
+    "18:45730322_T_G": "c.2T>G",
+    "18:45731074_T_C": "c.211T>C",
+    "18:45734291_G_A": "c.359G>A",
+    "18:45734315_T_C": "c.383T>C",
+    "18:45739242_C_A": "c.743C>A",
+    "18:45739645_T_G": "c.929T>G",
+    "18:45749842_C_CA": "c.1067dupA",
+    "18:45749894_AG_A": "c.1114del",
+    "1:159205709_G_A": "c.270G>A",
+    "1:25290660_AGTGCTTTGTCG_A": "c.361_371del",
+    "1:25321953_TTTCTGG_T": "c.1219_1224delTTCTGG",
+    "1:25375372_G_A": "c.1130C>T",
+    "1:25390776_C_T": "c.774G>A",
+    "1:25402672_G_A": "c.410C>T",
+    "1:25408832_C_A": "c.186G>T",
+    "1:25420739_G_C": "c.48C>G",
+    "2:126693875_G_A": "c.118G>A",
+    "2:126696088_A_C": "c.333A>C",
+    "2:219217782_C_T": "c.575G>A",
+    "19:5844526_A_G": "c.314C",
+    "19:5844638_G_A": "c.202T",
 }
