@@ -24,7 +24,7 @@ trail.
 - Prefer explicit, unambiguous allele definitions, phenotype strings, and logs.
   Use Google-style docstrings for new prose; preserve existing real log examples
   even when their formatting is imperfect. Keep notes and comments technology-agnostic.
-- **Version stays 2.4.4 until the maintainer explicitly agrees otherwise.** Do not
+- **Version stays 2.4.5 until the maintainer explicitly agrees otherwise.** Do not
   bump the package or database version, including implied future releases in
   docstrings. Date a behavior change by what changed. If a package version change
   is agreed, check all four version locations; database versioning is separate.
@@ -75,6 +75,10 @@ integration, and final review in the main conversation.
   unittest case before fixing. Reuse already-applied regression cases rather than
   proposing them again. Check related pitfalls in `RBC_EQ_REFERENCE.md` before
   touching that code.
+- For trace reviews, always provide side-by-side comparison and a ready-to-run
+  `code --diff <before/default trace> <after/strict trace>` command. Preserve the
+  complete original blocks, including timestamps. Clearly label missing trace
+  blocks; never fabricate or reconstruct them as original evidence.
 - Supply the **full raw debug block** from the sample/BG line through the `______`
   terminator. No excerpts or reformatting; timestamps stay intact except that the
   leading timestamp may be removed. Save it in the working directory and tell the

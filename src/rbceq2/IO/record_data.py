@@ -12,7 +12,7 @@ import argparse
 from rbceq2.core_logic.constants import DB_VERSION, VERSION, AlleleState, GENOMIC_TO_TRANSCRIPT_GRCh37, GENOMIC_TO_TRANSCRIPT_GRCh38
 from rbceq2.IO.validation import validate_vcf
 
-from rbceq2.core_logic.utils import collapse_variant
+from rbceq2.core_logic.utils import Zygosity, collapse_variant
 
 
 def configure_logging(args: argparse.Namespace) -> str:
@@ -162,6 +162,92 @@ def reference_coding(variant: str, ref_genome: str) -> str | None:
     return _reference_coding_by_position(ref_genome).get(variant.split("_")[0])
 
 
+def format_unused_variants(bg: Any, ref: str) -> str:
+    """One cell of the unused-variants table: a blood group's unused variants.
+
+    An entry is the line the debug trace prints under 'Vars_unused:' for the same
+    variant, followed by the FILTER value the trace prints under
+    'Vars_unused_FILTERs:', so an entry can be found in the log by its first three
+    fields:
+
+        1:42830901_C_T : c.219C>T : Heterozygous : PASS
+
+    The fields are the variant as the trace writes it (a long allele is collapsed
+    to type and length), the coding annotation, the zygosity, and FILTER. '(None)'
+    means the database has no coding annotation for this exact change. Where a
+    genotype could not be read the third field is the genotype as the input wrote
+    it, as in the trace.
+
+    Entries are in the order of the debug trace and are joined by a comma, the
+    separator of the genotype table. A position the caller left uncalled is not a
+    variant the sample carries and is left out: those are reported by the no-call
+    summary, the strict warnings and the debug trace. That is decided by zygosity,
+    not by how the input spells an uncalled row.
+
+    A reference token ('_ref') is left out too. It states that the sample has the
+    reference at a position, which is not a variant the sample carries. The debug
+    trace still lists it under 'Vars_unused:'; this table does not.
+
+    No field holds a comma today. FILTER is the one that could, because the VCF
+    specification forbids only whitespace and semicolons in a FILTER code, so a
+    comma inside an entry is written '%2C', the specification's own encoding.
+
+    Args:
+        bg (BloodGroup): A blood group after record_unused_variants.
+        ref (str): 'GRCh37' or 'GRCh38', which selects the coding annotations.
+
+    Returns:
+        str: The entries joined by ','; an empty string when the group has no
+        called unused variant.
+
+    Example:
+        unused_pool    -> {'1:42830901_C_T': 'Heterozygous',
+                           '1:42830950_C_<NON_REF>': 'No_data',
+                           '4:143997559_ref': 'Homozygous'}
+        unused_filters -> {'1:42830901_C_T': 'PASS',
+                           '1:42830950_C_<NON_REF>': '.',
+                           '4:143997559_ref': 'not read - reference token'}
+        returns        -> '1:42830901_C_T : c.219C>T : Heterozygous : PASS'
+    """
+    transcripts = (
+        GENOMIC_TO_TRANSCRIPT_GRCh37
+        if ref == "GRCh37"
+        else GENOMIC_TO_TRANSCRIPT_GRCh38
+    )
+    entries = []
+    for variant, zygosity in sorted(bg.unused_pool.items()):
+        if zygosity == Zygosity.NO_DATA or variant.endswith("_ref"):
+            continue
+        entry = " : ".join(
+            [
+                collapse_variant(variant),
+                transcripts.get(variant, "(None)"),
+                str(zygosity),
+                str(bg.unused_pool_filters.get(variant, ".")),
+            ]
+        )
+        entries.append(entry.replace(",", "%2C"))
+    return ",".join(entries)
+
+
+def unused_variants_row(bgs: dict[str, Any], ref: str) -> dict[str, str]:
+    """One sample's row of the unused-variants table.
+
+    Every blood group the sample was reported for gets a cell, so the table has
+    the columns of the genotype table. A group with nothing to list gets an empty
+    cell rather than no cell.
+
+    Args:
+        bgs (dict[str, BloodGroup]): The sample's blood groups by name, as
+            find_hits returns them.
+        ref (str): 'GRCh37' or 'GRCh38'.
+
+    Returns:
+        dict[str, str]: Blood group name -> cell, see format_unused_variants.
+    """
+    return {name: format_unused_variants(bg, ref) for name, bg in bgs.items()}
+
+
 def record_filtered_data(results: tuple[Any], ref: str) -> None:
     """Record filtered data by logging debug information for each blood group.
 
@@ -285,17 +371,10 @@ def report_no_call_summary(
 ) -> None:
     """Warn, once per run, about database loci the caller did not call.
 
-    A no-call means the alleles that need that locus could not be confirmed, so they were
-    excluded (see remove_alleles_with_no_call_variants) and the call fell back to the
-    reference allele. That is the same contract every other missing-data path in RBCeq2
-    follows - a hom ref row is dropped, a non-PASS variant is dropped, a low depth variant
-    is dropped, and in each case the result reverts to reference. Applying it silently is
-    the problem: a probe that fails in most samples produces confident wildtype calls for
-    all of them with nothing in the normal log to say so.
-
-    Worth reading carefully at an antithetical locus, where 'reverted to reference' is a
-    positive claim about an antigen rather than an absence - GYPB*04 asserts s+, it does
-    not mean 'no S/s result'.
+    Each count records samples with an uncalled genotype at the indicated locus.
+    A candidate allele that requires that variant is excluded under
+    no_call_at_defining_variant. The genotype table gives the final result for
+    each sample and blood group.
 
     Real example, from a 1000 Genomes microarray call set of 2318 samples, where the FY
     GATA probe had failed almost completely:
@@ -316,11 +395,13 @@ def report_no_call_summary(
     if not no_calls or not samples_processed:
         return
 
+    count = len(no_calls)
+    subject = "1 database locus was" if count == 1 else f"{count} database loci were"
     logger.warning(
-        f"{len(no_calls)} database loci were not called in at least one sample. The "
-        f"alleles that need them were excluded (no_call_at_defining_variant) and the "
-        f"call reverted to reference, so missing or low quality data is reported as "
-        f"wildtype. Check these before trusting the affected blood groups:"
+        f"{subject} not called in at least one sample. "
+        "Candidate alleles requiring an uncalled variant are excluded under "
+        "no_call_at_defining_variant. An uncalled genotype provides no evidence "
+        "for the reference allele. See the genotype table for the reported call."
     )
     ranked = sorted(no_calls.items(), key=lambda kv: (-len(kv[1]), kv[0]))
     for (bg_name, variant), samples in ranked:

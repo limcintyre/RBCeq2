@@ -23,6 +23,7 @@ import rbceq2.phenotype.choose_pheno as ph
 from rbceq2.core_logic.constants import (
     PhenoType,
     DB_VERSION,
+    UNDETERMINED_PHENOTYPE,
     UNDETERMINED_SLOT,
     VERSION,
 )
@@ -42,6 +43,7 @@ from rbceq2.IO.record_data import (
     report_no_call_summary,
     save_df,
     stamps,
+    unused_variants_row,
 )
 from rbceq2.IO.vcf import (
     VCF,
@@ -101,6 +103,15 @@ def parse_args(args: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Disable FILTER-based allele exclusion; other inference checks still apply",
         default=False,
+    )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        default=False,
+        help=(
+            "Refuse reference fallback at explicitly missing defining genotypes "
+            "in VCF or gVCF; absent-row reference defaults remain unchanged"
+        ),
     )
     parser.add_argument(
         "--processes",
@@ -165,6 +176,15 @@ def parse_args(args: list[str]) -> argparse.Namespace:
         ),
         default=False,
     )
+    parser.add_argument(
+        "--unused_variants",
+        action="store_true",
+        help=(
+            "Write a fourth table, <out>_unused_variants.tsv: per sample and blood "
+            "group, the called variants at database positions that were not used"
+        ),
+        default=False,
+    )
 
     return parser.parse_args(args)
 
@@ -218,7 +238,8 @@ def main():
             # the read filter is about to discard the rows carrying it. See PloidyScan.
             ploidy_scan = PloidyScan(args.reference_genome)
             multi_vcf = read_vcf(
-                str(args.vcf), intervals, db.unique_variants, ploidy_scan
+                str(args.vcf), intervals, db.unique_variants, ploidy_scan,
+                args.min_size,
             )
             haploid_by_sample = {
                 sample: frozenset(chroms)
@@ -244,6 +265,8 @@ def main():
     dfs_geno = {}
     dfs_pheno_numeric = {}
     dfs_pheno_alphanumeric = {}
+    # Filled only with --unused_variants; the three tables above never read it.
+    dfs_unused = {}
     # (blood group, variant) -> samples where the caller made no call there
     no_calls: dict[tuple[str, str], set[str]] = defaultdict(set)
     failures: list[SampleFailure] = []
@@ -271,6 +294,10 @@ def main():
                 dfs_geno[sample] = genos
                 dfs_pheno_numeric[sample] = numeric_phenos
                 dfs_pheno_alphanumeric[sample] = alphanumeric_phenos
+                if args.unused_variants:
+                    dfs_unused[sample] = unused_variants_row(
+                        bgs, args.reference_genome
+                    )
                 for bg_name, bg in bgs.items():
                     for variant, zygosity in bg.variant_pool.items():
                         if zygosity == Zygosity.NO_DATA:
@@ -301,6 +328,11 @@ def main():
         dfs_pheno_alphanumeric, orient="index"
     ).sort_index()
     save_df(df_pheno_alpha, f"{args.out}_pheno_alphanumeric.tsv", UUID)
+    if args.unused_variants:
+        # Same samples, same sort and same writer as the three tables above, so
+        # the four files line up row for row and column for column.
+        df_unused = pd.DataFrame.from_dict(dfs_unused, orient="index").sort_index()
+        save_df(df_unused, f"{args.out}_unused_variants.tsv", UUID)
     if args.PDFs:
         generate_all_reports(df_geno, df_pheno_alpha, df_pheno_numeric, args.out, UUID)
 
@@ -409,6 +441,50 @@ def find_hits_or_failure(
         )
 
 
+def format_called_phenotypes(
+    bg, ant_type: PhenoType, own_genotypes: list[str]
+) -> str:
+    """Join a blood group's phenotype alternatives for the output tables.
+
+    Phenotypes exist only for fully named pairs. A reported genotype candidate
+    with an unnamed slot is one more alternative and has no phenotype, so
+    UNDETERMINED_PHENOTYPE is written for it, last. A group with no genotype at
+    all is reported 'Undetermined/Undetermined' and is treated the same way.
+
+    This is written in both notations, including for a group the database gives
+    no phenotype in that notation. An empty cell is then left with one meaning:
+    the genotype is fully named and has no phenotype in that notation.
+
+    Args:
+        bg (BloodGroup): The blood group after the phenotype stages.
+        ant_type (PhenoType): Numeric or alphanumeric.
+        own_genotypes (list[str]): The group's reported genotype strings, taken
+            before another group's are copied in beside them for reporting.
+            Those make no statement about this group.
+
+    Returns:
+        str: Alternatives separated by ' | ', sorted, with the undetermined
+        alternative last where it applies.
+
+    Example:
+        genotypes -> ['KN*01.-05+KN*01.10+KN*01.12+KN*01W/KN*01.-08',
+                      'KN*01.-08/Undetermined']
+        numeric   -> 'KN:1,-2,3,4,5,-6,-7,8,9,10,11,12,13 | Undetermined'
+
+        genotypes -> ['KN*01.-05/Undetermined']
+        numeric   -> 'Undetermined'
+    """
+    phenotypes = sorted(set(bg.phenotypes[ant_type].values()))
+    if not own_genotypes or any(
+        UNDETERMINED_SLOT in genotype.split("/") for genotype in own_genotypes
+    ):
+        # An empty entry is a named pair without a phenotype in this notation.
+        # Beside the undetermined alternative it would only add a separator.
+        phenotypes = [pheno for pheno in phenotypes if pheno]
+        phenotypes.append(UNDETERMINED_PHENOTYPE)
+    return " | ".join(phenotypes)
+
+
 def find_hits(
     db: Db,
     vcf: tuple[pd.DataFrame, str] | Path,
@@ -423,7 +499,7 @@ def find_hits(
         # One file, so the scan has one entry and read_vcf has named its column 'SAMPLE'.
         ploidy_scan = PloidyScan(args.reference_genome)
         vcf_filtered_by_500kb_padded_bed = read_vcf(
-            str(vcf), intervals, db.unique_variants, ploidy_scan
+            str(vcf), intervals, db.unique_variants, ploidy_scan, args.min_size
         )
         vcf = VCF(
             vcf_filtered_by_500kb_padded_bed,
@@ -432,6 +508,7 @@ def find_hits(
             vcf.stem,
             args.reference_genome,
             ploidy_scan.for_sample("SAMPLE"),
+            no_filter=args.no_filter,
         )
     else:
         # Split out of a cohort, so the scan was done once in main over the whole file.
@@ -442,6 +519,7 @@ def find_hits(
             vcf[-1],
             args.reference_genome,
             (haploid_by_sample or {}).get(vcf[-1]),
+            no_filter=args.no_filter,
         )
     reader = SvReader(df=vcf.df, min_size=args.min_size)
     events = list(reader.events())
@@ -472,8 +550,20 @@ def find_hits(
                 f"PS={metrics['PS']} FILTER={match.vcf.filter_value}"
             )
 
+    no_data_loci = dp.explicit_no_data_loci(vcf)
+    strict_reference_fallback = partial(
+        dp.reference_fallback_blocked_by_no_data,
+        reference_alleles=db.reference_alleles,
+        no_data_loci=no_data_loci,
+        strict=getattr(args, "strict", False),
+        gene_absent_subtypes=db.gene_absent_subtypes,
+    )
     res = dp.raw_results(db, vcf, excluded, var_map, matches)
     res = dp.make_blood_groups(res, vcf.sample)
+    # The unused-variant collector feeds the debug trace and the optional
+    # unused-variants table. It writes only the unused pools, which no inference
+    # stage reads, so switching it on cannot change a result.
+    collect_unused = args.debug or getattr(args, "unused_variants", False)
 
     pipe: list[Callable] = [
         partial(
@@ -500,7 +590,7 @@ def find_hits(
                     selected_sv_filters=selected_sv_filters,
                 )
             ]
-            if args.debug
+            if collect_unused
             else []
         ),
         partial(
@@ -533,7 +623,10 @@ def find_hits(
             phased=args.phased,
             reference_alleles=db.reference_alleles,
         ),
-        filt.cant_name_second_slot_cuz_ref_impossible,
+        partial(
+            filt.cant_name_second_slot_cuz_ref_impossible,
+            no_data_loci=no_data_loci,
+        ),
         partial(
             filt_phase.narrow_second_slot_candidates_by_phase,
             phased=args.phased,
@@ -580,7 +673,10 @@ def find_hits(
         filt.ensure_HET_SNP_used,
         filt.cant_pair_deletion_with_ref_cuz_HEM_SNP_defines_an_allele,
         filt.ABO_cant_pair_with_ref_cuz_261delG_HET,
-        filt.cant_name_second_slot_cuz_shared_variant_has_too_few_copies,
+        partial(
+            filt.cant_name_second_slot_cuz_shared_variant_has_too_few_copies,
+            no_data_loci=no_data_loci,
+        ),
         filt.cant_pair_with_ref_cuz_shared_variant_has_too_few_copies,
         filt.cant_pair_with_ref_cuz_SNPs_must_be_on_other_side,
         filt.filter_HET_pairs_by_weight,
@@ -621,8 +717,33 @@ def find_hits(
     preprocessor = compose(*pipe)
     res = preprocessor(res)
 
+    groups_before_refs = set(res)
     res = dp.add_refs(db, res, excluded, vcf)
+    if collect_unused:
+        # Late groups missed the pipeline's diagnostic evidence collector.
+        # Show their raw no-call observations beside strict exclusions.
+        late_groups = {
+            name: bg for name, bg in res.items()
+            if name not in groups_before_refs
+        }
+        res.update(dp.record_unused_variants(
+            late_groups, vcf=vcf, loci_by_type=db.loci_by_type, df=vcf.df,
+            selected_sv_filters=selected_sv_filters,
+        ))
+    res = strict_reference_fallback(res)
+    if getattr(args, "strict", False):
+        res = dp.warn_if_reference_rests_on_weak_blocks(
+            res, weak_reference_loci=vcf.weak_reference_loci,
+            loci_by_type=db.loci_by_type,
+        )
+        res = dp.warn_if_uncalled_loci_led_to_no_refusal(
+            res, no_data_loci=no_data_loci, loci_by_type=db.loci_by_type,
+            reference_alleles=db.reference_alleles,
+        )
 
+    # Taken before the FUT1/FUT2 exchange below, which copies each group's
+    # genotypes into the other's for reporting.
+    own_genotypes = {k: list(bg.genotypes) for k, bg in res.items()}
     fut2s = res["FUT2"].genotypes.copy()
     fut1s = res["FUT1"].genotypes.copy()
     for allele_pair in fut2s:
@@ -673,11 +794,15 @@ def find_hits(
     res = ph.FUT1(res)
 
     formated_called_numeric_phenos = {
-        k: " | ".join(sorted(set(bg.phenotypes[PhenoType.numeric].values())))
+        k: format_called_phenotypes(
+            bg, PhenoType.numeric, own_genotypes[k]
+        )
         for k, bg in res.items()
     }
     formated_called_alphanumeric_phenos = {
-        k: " | ".join(sorted(set(bg.phenotypes[PhenoType.alphanumeric].values())))
+        k: format_called_phenotypes(
+            bg, PhenoType.alphanumeric, own_genotypes[k]
+        )
         for k, bg in res.items()
     }
 

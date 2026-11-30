@@ -17,6 +17,8 @@ from rbceq2.core_logic.constants import (
     SYNTHESISED_HOM_REF_GT,
     NOVEL_DELETION_SLOT,
     UNDETERMINED_SLOT,
+    WEAK_REFERENCE_DEPTH,
+    WEAK_REFERENCE_GQ,
 )
 from rbceq2.core_logic.filter_semantics import filter_excludes_allele
 from rbceq2.core_logic.utils import (
@@ -915,7 +917,8 @@ def record_unused_variants(
 ) -> BloodGroup:
     """Collect the variants at this blood group's loci that the pool does not hold.
 
-    Diagnostic only. Nothing downstream reads what this writes; it exists so the debug
+    Diagnostic only. No inference stage reads what this writes; it is reported by the
+    debug trace and, when asked for, by the unused-variants table. It exists so the debug
     trace can answer a question it currently cannot. When every allele a blood group had
     is discarded the variant pool comes out empty, and the trace then shows no variants
     at all - indistinguishable from a sample that was wildtype at every locus. Reading
@@ -2020,6 +2023,293 @@ def get_genotypes(
 
 
 @apply_to_dict_values
+def warn_if_reference_rests_on_weak_blocks(
+    bg: BloodGroup,
+    weak_reference_loci: dict[str, tuple[int | None, int | None]],
+    loci_by_type: dict[str, dict[str, frozenset[int]]],
+) -> BloodGroup:
+    """Say, once per blood group, that some of its reference evidence is thin.
+
+    A reference block is read as a measured reference call whatever its depth or
+    genotype quality; quality is the caller's to judge and reaches this tool
+    through the genotype and FILTER. Strict mode promises that reference is not
+    reported where the input fails to establish it, so a strict run says where the
+    reference it accepted came from blocks with little behind them. Nothing is
+    changed: no allele is removed and no slot is refused.
+
+    One warning per sample and blood group, giving the number of database loci and
+    not the loci, which would be hundreds of lines on a low-coverage sample. The
+    loci and their values go to the debug log.
+
+    Args:
+        bg (BloodGroup): The sample's blood group, returned unchanged.
+        weak_reference_loci (dict[str, tuple[int | None, int | None]]): 'chrom:pos'
+            of each database locus taken as reference from a low-evidence block,
+            with the depth and genotype quality the block states.
+        loci_by_type (dict[str, dict[str, frozenset[int]]]): Blood group type ->
+            chromosome -> database positions.
+
+    Returns:
+        BloodGroup: The blood group, unchanged.
+    """
+    found = sorted(
+        (chrom, pos)
+        for chrom, positions in loci_by_type.get(bg.type, {}).items()
+        for pos in positions
+        if f"{chrom}:{pos}" in weak_reference_loci
+    )
+    if not found:
+        return bg
+    logger.warning(
+        f"Reference at {len(found)} database position/s rests on reference blocks "
+        f"with depth under {WEAK_REFERENCE_DEPTH} or genotype quality under "
+        f"{WEAK_REFERENCE_GQ}. Sample: {bg.sample}, BG: {bg.type}. Strict mode read "
+        "them as measured reference calls. The positions are in the debug log."
+    )
+    described = []
+    for chrom, pos in found:
+        depth, quality = weak_reference_loci[f"{chrom}:{pos}"]
+        described.append(
+            f"{chrom}:{pos} depth="
+            f"{'.' if depth is None else depth} GQ="
+            f"{'.' if quality is None else quality}"
+        )
+    logger.debug(
+        f"Weak reference blocks: Sample: {bg.sample}, BG: {bg.type}; "
+        + "; ".join(described)
+    )
+    return bg
+
+
+@apply_to_dict_values
+def warn_if_uncalled_loci_led_to_no_refusal(
+    bg: BloodGroup,
+    no_data_loci: frozenset[str],
+    loci_by_type: dict[str, dict[str, frozenset[int]]],
+    reference_alleles: dict[str, Allele],
+) -> BloodGroup:
+    """Say, once per blood group, that uncalled loci left its result standing.
+
+    Strict mode refuses a reference slot only where the reference allele itself
+    depends on an uncalled locus. An uncalled locus that defines some other allele
+    refuses nothing: that allele is simply not raised, and the group is reported
+    from what was called, as though the allele were known to be absent. A strict
+    run says so, because its reader is relying on reference and named alleles
+    alike being established by the input. Nothing is changed.
+
+    Loci behind a refusal this group did receive are left out: the result already
+    shows an unnamed slot for them. One warning per sample and blood group, giving
+    the number of loci; the loci go to the debug log.
+
+    Args:
+        bg (BloodGroup): The sample's blood group after the strict fallback step,
+            returned unchanged.
+        no_data_loci (frozenset[str]): Explicitly uncalled 'chrom:pos' keys.
+        loci_by_type (dict[str, dict[str, frozenset[int]]]): Blood group type ->
+            chromosome -> database positions.
+        reference_alleles (dict[str, Allele]): Curated reference definitions.
+
+    Returns:
+        BloodGroup: The blood group, unchanged.
+    """
+    uncalled = sorted(
+        (chrom, pos)
+        for chrom, positions in loci_by_type.get(bg.type, {}).items()
+        for pos in positions
+        if f"{chrom}:{pos}" in no_data_loci
+    )
+    reference = reference_alleles.get(bg.type)
+    if reference is not None and bg.filtered_out.get(
+        "reference_fallback_blocked_by_no_data"
+    ):
+        behind_refusal = {
+            token.split("_")[0] for token in reference.defining_variants
+        }
+        uncalled = [
+            (chrom, pos) for chrom, pos in uncalled
+            if f"{chrom}:{pos}" not in behind_refusal
+        ]
+    if not uncalled:
+        return bg
+    logger.warning(
+        f"{len(uncalled)} database position/s are uncalled and strict mode refused "
+        f"nothing because of them. Sample: {bg.sample}, BG: {bg.type}. An allele "
+        "defined at one of them is neither confirmed nor excluded by this input. "
+        "The positions are in the debug log."
+    )
+    logger.debug(
+        f"Uncalled loci without a refusal: Sample: {bg.sample}, BG: {bg.type}; "
+        + "; ".join(f"{chrom}:{pos}" for chrom, pos in uncalled)
+    )
+    return bg
+
+
+def explicit_no_data_loci(vcf: VCF) -> frozenset[str]:
+    """Collect explicitly uncalled loci without interpreting absent rows.
+
+    Args:
+        vcf (VCF): Sample evidence after block projection and row
+            reconciliation.
+
+    Returns:
+        frozenset[str]: Chromosome-position keys with missing GTs and no
+        measured GT.
+    """
+    missing = set()
+    measured = set()
+    for token, metrics in vcf.variants.items():
+        locus = token.split("_")[0]
+        if "." in parse_GT(metrics["GT"]):
+            missing.add(locus)
+        else:
+            measured.add(locus)
+    return frozenset(missing - measured)
+
+
+@apply_to_dict_values
+def reference_fallback_blocked_by_no_data(
+    bg: BloodGroup,
+    reference_alleles: dict[str, Allele],
+    no_data_loci: frozenset[str],
+    strict: bool = False,
+    gene_absent_subtypes: dict[str, str] | None = None,
+) -> BloodGroup:
+    """Refuse reference fallback at uncalled defining loci in strict mode.
+
+    Record removed reference pairs and retain any independently named
+    partner as a single known slot, also where other pairs survive: the
+    partner is then reported beside them as one further candidate with its
+    second slot unnamed. Run after late reference insertion so
+    both pairing routes have completed before the fallback decision. Missing database sites
+    and unreported VCF loci impose no extra requirement.
+
+    Args:
+        bg (BloodGroup): The sample's blood group and candidate pairs.
+        reference_alleles (dict[str, Allele]): Curated reference definitions.
+        no_data_loci (frozenset[str]): Explicitly uncalled chromosome-position
+            keys.
+        strict (bool): Whether the optional strict fallback rule is enabled.
+        gene_absent_subtypes (dict[str, str] | None): Copy-loss names for
+            rendering surviving pairs through the ordinary genotype renderer.
+
+    Returns:
+        BloodGroup: Updated pairs, named exclusions, and any known single slot.
+    """
+    reference = reference_alleles.get(bg.type)
+    if not strict or reference is None or not any(
+        token.split("_")[0] in no_data_loci
+        for token in reference.defining_variants
+    ):
+        return bg
+    # Earlier filters can name a single reference slot without retaining a
+    # pair. Apply the same evidence rule to that exact allele identifier;
+    # prefixes and compound allele names are independent claims.
+    slot_changed = False
+    single_slots = []
+    for genotype in bg.single_slot_genotypes:
+        slots = genotype.split("/")
+        if reference.genotype in slots:
+            slots = [
+                UNDETERMINED_SLOT if slot == reference.genotype else slot
+                for slot in slots
+            ]
+            slot_changed = True
+        single_slots.append("/".join(slots))
+    if slot_changed:
+        bg.single_slot_genotypes = sorted(set(single_slots))
+        bg.filtered_out["reference_fallback_blocked_by_no_data"].append(
+            reference
+        )
+
+    # The renderer reports co-existing pairs wherever that state exists and
+    # ordinary pairs only where it does not. A blocked pair in the other state
+    # was never part of the answer, so its partner is not a candidate to keep.
+    reported_state = (
+        AlleleState.CO if bg.alleles.get(AlleleState.CO) is not None
+        else AlleleState.NORMAL
+    )
+    named = set()
+    removed = False
+    for state in (AlleleState.NORMAL, AlleleState.CO):
+        pairs = bg.alleles.get(state) or []
+        # A lone gene copy uses the reference slot as a reporting placeholder
+        # for gene absence. The ordinary renderer already replaces that slot;
+        # only a real reference claim should be blocked here.
+        blocked = [
+            pair for pair in pairs
+            if pair.contains_reference
+            and not (
+                bg.locus_copies == 1 and bg.chrom_copies == 2
+                and not pair.all_reference
+                and not any(is_deletion_only_allele(allele) for allele in pair)
+            )
+        ]
+        if state == reported_state:
+            for pair in blocked:
+                named.update(
+                    allele.genotype for allele in pair if not allele.reference
+                )
+        if blocked:
+            bg.remove_pairs(
+                blocked, "reference_fallback_blocked_by_no_data",
+                allele_type=state, reverts_to_reference=False,
+            )
+            removed = True
+            if state == AlleleState.CO and not bg.alleles[state]:
+                bg.alleles[state] = None
+    # A blocked pair's named partner was observed; only the reference beside it
+    # lacked evidence. That candidate therefore stays in the answer with the
+    # unsupported slot unnamed, whether or not another pair survives. Dropping
+    # it would present the surviving pairs as the only readings of the data.
+    partial_candidates: list[str] = []
+    if removed:
+        if bg.chrom_copies == 1:
+            unresolved_slot = HAPLOID_SECOND_SLOT
+        elif bg.locus_copies == 1 and not named:
+            unresolved_slot = (gene_absent_subtypes or {}).get(
+                bg.type, NOVEL_DELETION_SLOT
+            )
+        else:
+            unresolved_slot = UNDETERMINED_SLOT
+        named_slots = sorted(f"{name}/{unresolved_slot}" for name in named)
+        if any(
+            bg.alleles.get(state)
+            for state in (AlleleState.NORMAL, AlleleState.CO)
+        ):
+            # Partial strings left by earlier filters are stale once a pair is
+            # callable. Those derived from pairs blocked here are not.
+            bg.single_slot_genotypes = named_slots
+            partial_candidates = named_slots
+        else:
+            known_slots = {
+                genotype for genotype in bg.single_slot_genotypes
+                if any(slot not in (UNDETERMINED_SLOT, HAPLOID_SECOND_SLOT)
+                       for slot in genotype.split("/"))
+            }
+            known_slots.update(named_slots)
+            bg.single_slot_genotypes = (
+                sorted(known_slots)
+                or bg.single_slot_genotypes
+                or [f"{UNDETERMINED_SLOT}/{unresolved_slot}"]
+            )
+    if removed or slot_changed:
+        # add_refs creates late groups without a co-existing state.
+        # The genotype renderer expects that state even when unused.
+        bg.alleles.setdefault(AlleleState.CO, None)
+        get_genotypes(
+            {bg.type: bg}, reference_alleles=reference_alleles,
+            gene_absent_subtypes=gene_absent_subtypes,
+        )
+        # The renderer writes surviving pairs and ignores partial strings while
+        # any pair exists, so the partial candidates are appended after it.
+        bg.genotypes.extend(
+            candidate for candidate in partial_candidates
+            if candidate not in bg.genotypes
+        )
+    return bg
+
+
+@apply_to_dict_values
 def cant_revert_to_ref_cuz_a_passing_call_denies_it(
     bg: BloodGroup,
     vcf: VCF,
@@ -2118,6 +2408,7 @@ def cant_revert_to_ref_cuz_a_passing_call_denies_it(
             denied = any(
                 called != token
                 and called.split("_")[0] == locus
+                and "." not in parse_GT(vcf.variants[called]["GT"])
                 and not variant_was_discarded(called, df, selected_sv_filters)
                 for called in vcf.variants
             )
@@ -2129,7 +2420,10 @@ def cant_revert_to_ref_cuz_a_passing_call_denies_it(
             # mistake this whole filter exists to avoid. Where it is present the sample
             # is homozygous reference, since a heterozygote would carry both tokens,
             # and no FILTER is consulted because a '_ref' token has none of its own.
-            denied = f"{locus}_ref" in vcf.variants
+            ref_metrics = vcf.variants.get(f"{locus}_ref")
+            denied = ref_metrics is not None and "." not in parse_GT(
+                ref_metrics["GT"]
+            )
         if denied:
             bg.remove_pairs(
                 list(pairs),
@@ -2721,7 +3015,7 @@ def add_refs(
                     AlleleState.FILT: [reference],
                     AlleleState.NORMAL: [Pair(*[reference] * 2)],
                 },
-                sample="ref",
+                sample=vcf.sample if vcf is not None else "ref",
             )
             if vcf is not None:
                 bg.chrom_copies = chrom_copies_for_bg(bg, vcf, db.single_copy_types)

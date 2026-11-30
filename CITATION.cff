@@ -30,10 +30,10 @@ authors:
     orcid: "https://orcid.org/0000-0001-6824-5432"
     affiliation: "Australian Red Cross Lifeblood"
 title: "RBCeq2"
-version: 2.4.4
-date-released: 2026-09-16
-url: "https://github.com/liammcintyre/RBCeq2"
-repository-code: "https://github.com/liammcintyre/RBCeq2.git"
+version: 2.4.5
+date-released: 2026-11-30
+url: "https://github.com/limcintyre/RBCeq2"
+repository-code: "https://github.com/limcintyre/RBCeq2.git"
 license: MIT
 keywords: [bioinformatics, blood-group, genomics]
 type: software

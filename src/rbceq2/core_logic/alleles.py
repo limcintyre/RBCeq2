@@ -347,7 +347,7 @@ class BloodGroup:
             Variants the sample carries at this blood group's database loci that are
             *not* in variant_pool, with the same three companion dicts plus the FILTER
             value of each. Written by record_unused_variants and read only by the debug
-            trace - nothing calls against it.
+            trace and the optional unused-variants table - nothing calls against it.
 
             It exists because an empty variant_pool is unreadable on its own. A blood
             group whose every allele was discarded shows no variants at all, so the
@@ -521,7 +521,7 @@ class BloodGroup:
             self.filtered_out[filter_name].append(allele)
         if to_remove and not self.alleles[allele_type]:
             logger.warning(
-                f"all alleles removed (will revert to reference): {self.sample} {self.type} {filter_name}"
+                f"all alleles removed: {self.sample} {self.type} {filter_name}"
             )
 
 

@@ -23,7 +23,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 
-from rbceq2.core_logic.constants import DB_VERSION, VERSION
+from rbceq2.core_logic.constants import DB_VERSION, UNDETERMINED_SLOT, VERSION
 
 # --- Reference Alleles ---
 # Used to determine if a genotype is homozygous reference (ref/ref).
@@ -124,6 +124,14 @@ REFERENCE_ALLELES: Dict[str, str] = {
 
 # Highlight color for non-reference genotypes — visible yellow
 HIGHLIGHT_COLOR = colors.Color(1.0, 0.92, 0.40)  # Bright yellow
+# Rows whose genotype could not be determined — pale blue, so that an absent
+# answer is never read as a detected variant.
+UNDETERMINED_COLOR = colors.Color(0.80, 0.87, 0.96)
+
+# The three classes a report row can fall into.
+ROW_REFERENCE = "reference"
+ROW_NON_REFERENCE = "non_reference"
+ROW_UNDETERMINED = "undetermined"
 # Default row backgrounds for alternating stripes
 DEFAULT_ROW_COLOR_EVEN = colors.Color(0.95, 0.95, 0.93)  # Beige-ish
 DEFAULT_ROW_COLOR_ODD = colors.Color(1.0, 1.0, 1.0)  # White
@@ -222,6 +230,86 @@ def _is_ref_ref(key: str, genotype_value: Optional[Any]) -> bool:
         # Skip empty segments
 
     return True
+
+
+def _is_undetermined(key: str, genotype_value: Optional[Any]) -> bool:
+    """Checks whether a genotype value names nothing beyond the reference.
+
+    A row is undetermined when at least one slot of a reported candidate is
+    the undetermined slot and no candidate names a non-reference allele. A
+    candidate that names a non-reference allele beside an undetermined slot
+    is evidence of that allele, so the row is not undetermined.
+
+    Args:
+        key: The gene/system name (e.g., "FY", "KEL", "HPA1").
+        genotype_value: The raw genotype value from the DataFrame.
+
+    Returns:
+        True if the genotype is undetermined, False otherwise.
+
+    Example:
+        "Undetermined/Undetermined"                      -> True
+        "KN*01.-05/KN*01.10,KN*01.-05/Undetermined"      -> False
+    """
+    if pd.isna(genotype_value) or genotype_value is None:
+        return False
+    clean_geno = str(genotype_value).replace("\n", "").replace("\r", "").strip()
+    slots = [
+        slot.strip()
+        for segment in clean_geno.split(",")
+        for slot in segment.split("/")
+        if slot.strip()
+    ]
+    if UNDETERMINED_SLOT not in slots:
+        return False
+    ref_allele = REFERENCE_ALLELES.get(key)
+    return all(slot == ref_allele for slot in slots if slot != UNDETERMINED_SLOT)
+
+
+def _row_class(key: str, genotype_value: Optional[Any]) -> str:
+    """Classifies a report row as reference, non-reference or undetermined.
+
+    Args:
+        key: The gene/system name (e.g., "FY", "KEL", "HPA1").
+        genotype_value: The raw genotype value from the DataFrame.
+
+    Returns:
+        One of ROW_REFERENCE, ROW_NON_REFERENCE and ROW_UNDETERMINED.
+    """
+    if _is_undetermined(key, genotype_value):
+        return ROW_UNDETERMINED
+    if _is_ref_ref(key, genotype_value):
+        return ROW_REFERENCE
+    return ROW_NON_REFERENCE
+
+
+def _summary_part(
+    non_reference: int, undetermined: int, total: int, noun: str
+) -> str:
+    """Builds one half of the summary line above the tables.
+
+    Args:
+        non_reference: Rows showing a non-reference genotype.
+        undetermined: Rows whose genotype is undetermined.
+        total: All rows of this kind.
+        noun: What a row is called, e.g. "blood group system".
+
+    Returns:
+        The count of non-reference rows, followed by the count of
+        undetermined rows where there are any.
+
+    Example:
+        (18, 2, 51, "blood group system") ->
+        "18 of 51 blood group systems show non-reference genotypes, 2 undetermined"
+    """
+    text = (
+        f"{non_reference} of {total} {noun}{'s' if total != 1 else ''}"
+        f" show{'s' if non_reference == 1 else ''}"
+        f" non-reference genotype{'s' if non_reference != 1 else ''}"
+    )
+    if undetermined:
+        text += f", {undetermined} undetermined"
+    return text
 
 
 # --- Data Preparation ---
@@ -392,10 +480,11 @@ def _build_table_from_keys(
     keys: List[str],
     sample_data: Dict[str, Optional[pd.Series]],
     styles: Dict[str, ParagraphStyle],
-) -> Tuple[Table, int]:
+) -> Tuple[Table, int, int]:
     """Builds a ReportLab Table from a list of gene/system keys.
 
-    Returns the Table and the count of non-ref/ref rows (highlighted rows).
+    Returns the Table, the count of non-reference rows and the count of
+    undetermined rows. The two kinds of row are shaded differently.
     """
     header_content = ["System/Gene", "Genotype", "Phenotype (Alpha)", "Phenotype (Num)"]
     header_row: List[Paragraph] = [
@@ -403,6 +492,7 @@ def _build_table_from_keys(
     ]
     table_data: List[List[Flowable]] = [header_row]
     highlight_rows: List[int] = []  # 1-based row indices to highlight
+    undetermined_rows: List[int] = []  # 1-based, shaded separately
 
     for i, key in enumerate(keys):
         geno_val = (
@@ -425,9 +515,12 @@ def _build_table_from_keys(
         formatted_alpha = _format_cell_content(alpha_val, separator="|")
         formatted_num = _format_cell_content(num_val, separator="|")
 
-        # Check if this row should be highlighted (not ref/ref)
-        if not _is_ref_ref(key, geno_val):
-            highlight_rows.append(i + 1)  # +1 because row 0 is the header
+        # Shade the row by class; +1 because row 0 is the header
+        row_class = _row_class(key, geno_val)
+        if row_class == ROW_NON_REFERENCE:
+            highlight_rows.append(i + 1)
+        elif row_class == ROW_UNDETERMINED:
+            undetermined_rows.append(i + 1)
 
         table_data.append(
             [
@@ -472,24 +565,34 @@ def _build_table_from_keys(
             ("BACKGROUND", (0, row_idx), (-1, row_idx), HIGHLIGHT_COLOR)
         )
 
+    for row_idx in undetermined_rows:
+        style_commands.append(
+            ("BACKGROUND", (0, row_idx), (-1, row_idx), UNDETERMINED_COLOR)
+        )
+
     table.setStyle(TableStyle(style_commands))
-    return table, len(highlight_rows)
+    return table, len(highlight_rows), len(undetermined_rows)
 
 
 def _create_consolidated_table(
     sample_data: Dict[str, Optional[pd.Series]],
     all_keys_for_sample: Set[str],
     styles: Dict[str, ParagraphStyle],
-) -> Tuple[List[Flowable], int, int]:
+) -> Tuple[List[Flowable], int, int, int, int]:
     """Creates the main data tables, separating HPA alleles to the bottom.
 
     Returns a tuple of:
     - List of Flowables (blood group table, then optionally HPA section)
     - Count of non-ref blood group systems
     - Count of non-ref HPA systems
+    - Count of undetermined blood group systems
+    - Count of undetermined HPA systems
     """
     if not all_keys_for_sample:
-        return [Paragraph("No data available for this sample.", styles["body"])], 0, 0
+        return (
+            [Paragraph("No data available for this sample.", styles["body"])],
+            0, 0, 0, 0,
+        )
 
     sorted_keys = sorted(list(all_keys_for_sample))
 
@@ -500,10 +603,12 @@ def _create_consolidated_table(
     flowables: List[Flowable] = []
     bg_highlight_count = 0
     hpa_highlight_count = 0
+    bg_undetermined_count = 0
+    hpa_undetermined_count = 0
 
     # Blood group systems table
     if blood_group_keys:
-        bg_table, bg_highlight_count = _build_table_from_keys(
+        bg_table, bg_highlight_count, bg_undetermined_count = _build_table_from_keys(
             blood_group_keys, sample_data, styles
         )
         flowables.append(bg_table)
@@ -515,12 +620,20 @@ def _create_consolidated_table(
             Paragraph("Human Platelet Antigens (HPA)", styles["section_heading"])
         )
         flowables.append(Spacer(1, 0.05 * inch))
-        hpa_table, hpa_highlight_count = _build_table_from_keys(
-            hpa_keys, sample_data, styles
+        hpa_table, hpa_highlight_count, hpa_undetermined_count = (
+            _build_table_from_keys(
+                hpa_keys, sample_data, styles
+            )
         )
         flowables.append(hpa_table)
 
-    return flowables, bg_highlight_count, hpa_highlight_count
+    return (
+        flowables,
+        bg_highlight_count,
+        hpa_highlight_count,
+        bg_undetermined_count,
+        hpa_undetermined_count,
+    )
 
 
 def _generate_pdf_report_for_sample(
@@ -577,6 +690,10 @@ def _generate_pdf_report_for_sample(
                 "Non-reference genotype detected", styles["table_cell"]
             ),
         ],
+        [
+            Paragraph("", styles["table_cell"]),
+            Paragraph("Genotype undetermined", styles["table_cell"]),
+        ],
     ]
     legend_table = Table(legend_data, colWidths=[0.3 * inch, 3.0 * inch])
     legend_table.setStyle(
@@ -584,8 +701,10 @@ def _generate_pdf_report_for_sample(
             [
                 ("BACKGROUND", (0, 0), (0, 0), DEFAULT_ROW_COLOR_EVEN),
                 ("BACKGROUND", (0, 1), (0, 1), HIGHLIGHT_COLOR),
+                ("BACKGROUND", (0, 2), (0, 2), UNDETERMINED_COLOR),
                 ("BOX", (0, 0), (0, 0), 0.75, colors.black),
                 ("BOX", (0, 1), (0, 1), 0.75, colors.black),
+                ("BOX", (0, 2), (0, 2), 0.75, colors.black),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("LEFTPADDING", (0, 0), (-1, -1), 4),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 4),
@@ -598,11 +717,15 @@ def _generate_pdf_report_for_sample(
     story.append(Spacer(1, 0.15 * inch))
 
     # 5. Create tables (blood groups + HPA separated)
-    table_flowables, bg_count, hpa_count = _create_consolidated_table(
-        sample_data, all_keys_for_sample, styles
-    )
+    (
+        table_flowables,
+        bg_count,
+        hpa_count,
+        bg_undetermined,
+        hpa_undetermined,
+    ) = _create_consolidated_table(sample_data, all_keys_for_sample, styles)
 
-    # 5a. Summary count of non-reference genotypes
+    # 5a. Summary count of non-reference and undetermined genotypes
     sorted_keys = sorted(list(all_keys_for_sample))
     total_bg = len([k for k in sorted_keys if not _is_hpa_key(k)])
     total_hpa = len([k for k in sorted_keys if _is_hpa_key(k)])
@@ -610,13 +733,11 @@ def _generate_pdf_report_for_sample(
     summary_parts = []
     if total_bg > 0:
         summary_parts.append(
-            f"{bg_count} of {total_bg} blood group system{'s' if total_bg != 1 else ''}"
-            f" show{'s' if bg_count == 1 else ''} non-reference genotype{'s' if bg_count != 1 else ''}"
+            _summary_part(bg_count, bg_undetermined, total_bg, "blood group system")
         )
     if total_hpa > 0:
         summary_parts.append(
-            f"{hpa_count} of {total_hpa} HPA system{'s' if total_hpa != 1 else ''}"
-            f" show{'s' if hpa_count == 1 else ''} non-reference genotype{'s' if hpa_count != 1 else ''}"
+            _summary_part(hpa_count, hpa_undetermined, total_hpa, "HPA system")
         )
     if summary_parts:
         summary_text = " | ".join(summary_parts)

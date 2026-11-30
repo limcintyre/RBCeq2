@@ -4,6 +4,7 @@ from rbceq2.phenotype.antigens import (
     AlphaNumericAntigen,
     AlphaNumericAntigenABO,
     AlphaNumericAntigenMNS,
+    AlphaNumericAntigenRHD,
     AlphaNumericAntigenVel,
     AlphaNumericAntigenXG,
     NumericAntigen,
@@ -129,6 +130,23 @@ class TestAntigenClasses(unittest.TestCase):
         self.assertEqual(antigen.base_name, "M")
         self.assertEqual(antigen.name, "M+")
         self.assertEqual(antigen.antithetical_antigen[0].given_name, "N")
+
+    def test_rhd_antigen_name(self):
+        for given_name, expressed, expected in (
+            ("D+el", True, "D+el"),
+            ("D+el", False, "D-"),
+            ("D+", True, "D+"),
+            ("D+weak", True, "D+w"),
+            ("D+el_partial", True, "D+el_partial"),
+        ):
+            with self.subTest(given_name=given_name, expressed=expressed):
+                antigen = AlphaNumericAntigenRHD(
+                    given_name=given_name,
+                    expressed=expressed,
+                    homozygous=False,
+                    antithetical_relationships={},
+                )
+                self.assertEqual(antigen.name, expected)
 
     def test_alphanumeric_antigen_Vel(self):
         antigen = AlphaNumericAntigenVel(

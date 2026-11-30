@@ -12,7 +12,7 @@
 > [!WARNING]
 > NOT FOR CLINICAL USE
 
-## Version v2.4.4
+## Version v2.4.5
 
 RBCeq2 infers blood-group genotypes and phenotypes from supplied variant calls using
 the curated ISBT allele definitions distributed with the package. Deterministic
@@ -24,7 +24,7 @@ and named exclusions behind the result.
 Python 3.12 or newer is required.
 
 ```bash
-python -m pip install rbceq2==2.4.4
+python -m pip install rbceq2==2.4.5
 rbceq2 --version
 rbceq2 --vcf sample.vcf.gz --out result --reference_genome GRCh38 --debug
 ```
@@ -45,18 +45,22 @@ Use `rbceq2 --help` for all current options. Useful switches include:
 | `--RH` | Include RHD/RHCE for the supported inputs described below. |
 | `--HPAs` | Include human platelet antigen results. |
 | `--no_filter` | Disable FILTER-based allele exclusion; inference checks still apply. |
+| `--strict` | Refuse unsupported reference fallback at explicitly missing defining genotypes in VCF or gVCF. |
 | `--validate` | Run additional VCF format checks. Basic input checks always run. |
 | `--PDFs` | Generate per-sample PDF reports. |
+| `--unused_variants` | Also write `result_unused_variants.tsv`, described under Outputs. Off by default. |
 | `--min_size` | Minimum indel/SV size for fuzzy structural matching; default 10. |
 | `--processes` | Worker processes; default 1. Large input loading also uses memory. |
 
 ## Input contract
 
-Provide genotyped VCF calls from an upstream caller, with its calling and coverage
-QC completed. **Native gVCFs are not supported in v2.4.4**: unspecified ALT
-placeholders such as `<NON_REF>`/`<*>` and reference blocks require additional
-handling. A gVCF can be read as text and still produce incomplete or misleading
-inference; use the caller's final genotyped VCF.
+Provide genotyped VCF or gVCF calls from an upstream caller, with its calling and
+coverage QC completed. From v2.4.5 the tool handles unspecified ALT placeholders
+such as `<NON_REF>`/`<*>` and projects reference/no-call blocks onto database loci.
+This does not establish coverage outside the supplied records or make different
+callers' outputs equivalent. See the strict-mode limitations below. Releases before
+v2.4.5 do not include this native gVCF handling; use the caller's final genotyped
+VCF with those.
 
 GT must be the first FORMAT key when the row is used for inference. Called indices
 must refer to REF (`0`) or an ALT declared by that row. Missing alleles use `.`.
@@ -107,14 +111,63 @@ can be retained; call-correctness failures and unrecognized values can exclude.
 Unrecognized values are named in warnings. `--no_filter` bypasses this FILTER-based
 exclusion, while genotype validity and inference rules remain active.
 
+A gVCF reference block is read for its genotype and its FILTER value only. Its
+depth and genotype quality decide nothing: a `0/0` block is a reference call
+however little is behind it, so a position the caller could not call must be
+written as a missing genotype. If a reference block carries a FILTER value that
+would exclude a variant call, it does not establish reference at the database loci
+it covers and is read there as a no-call; `PASS`, absent filtering and values
+unrelated to call correctness leave it a reference call. `--no_filter` bypasses
+this too.
+
 A no-call such as `.`, `./.`, or a partial missing GT becomes `NO_DATA` and alleles
 requiring that uncalled variant are excluded by name. All nonmissing indices must
-still be valid for the row.
+still be valid for the row. The no-call summary lists the affected loci and the
+number of samples with a no-call at each. Read the genotype table for each
+sample’s reported result.
 
 **A reference output does not establish sequencing coverage.** Missing records can
 lead to reference defaults, and a no-call can still reach a reference fallback when
 no candidate remains. Inspect the debug evidence and exclusions; a fallback is not
 a measured homozygous-reference call.
+
+The `--strict` option is new in v2.4.5. It applies to ordinary VCF and gVCF
+input. Its defensible meaning
+is **"reference is not established by this input"**; it does not establish that an
+assay failed or that there were no reads.
+
+Explicit missing genotypes remain `NO_DATA` in both modes and do not generate
+`_ref` tokens. With `--strict`, a reference slot that depends on an explicitly
+missing genotype at a required defining site becomes `Undetermined`;
+independently supported slots are retained. This rule remains active with
+`--no_filter`.
+
+**Strict mode warns where the evidence it accepted is thin or incomplete.** Two
+warnings are logged, each once per sample and blood group with a count of database
+loci; the loci themselves are in the debug log. Neither changes a result.
+
+- Reference taken from a gVCF reference block with depth under 5 or genotype
+  quality under 5. The block is still read as a measured reference call.
+- Database loci that the input leaves uncalled and that led to no refusal. Strict
+  mode refuses a reference slot only where the reference allele itself depends on
+  an uncalled locus. At another uncalled locus, the input cannot establish
+  whether the sample carries an allele defined there. The reported genotype
+  uses the remaining evidence.
+
+**Missing genotypes have different possible origins.** A cohort merge can insert
+`./.` when a sample's input file has no record at a site. Such an entry does not
+prove that the site was assayed and the assay failed. A native gVCF can also report
+`./.` despite nonzero depth. Strict mode does not distinguish these origins; it
+uses the missing genotype in the supplied input. A missing genotype is not a
+measured homozygous-reference call (`0/0`). Check the input's calling and merging
+history before interpreting strict refusals.
+
+**Absent-row reference synthesis is unchanged, including in strict mode.** An
+omitted site in a variant-only single-sample VCF can still generate `_ref` tokens
+under the existing rules. A covering gVCF block supplies evidence even without a
+row starting at the exact locus; a no-call block is therefore explicit missing
+evidence. Strict mode does not infer coverage gaps from absent records and is not
+a guarantee that every reported reference allele was measured.
 
 ## Outputs and interpretation
 
@@ -145,6 +198,25 @@ Genotype alternatives are comma-separated. Phenotype alternatives are listed
 independently and can be deduplicated, so entries must not be joined by position
 between files. A slash can be part of a phenotype name.
 
+### Unused variants table
+
+`--unused_variants` adds `result_unused_variants.tsv`, with the rows and columns of
+the genotype table. A cell lists the variants the sample was called with at that
+blood group's database positions that the result did not use, comma-separated, in
+the order of the `Vars_unused` section of the `--debug` log:
+
+`1:42830901_C_T : c.219C>T : Heterozygous : PASS`
+
+The fields are the variant (a long allele is shown as type and length), its coding
+annotation, its zygosity and its FILTER value. `(None)` means the database has no
+coding annotation for that exact change. A comma inside a FILTER value is written
+`%2C`. Positions the caller left uncalled are not listed; see the no-call summary,
+the strict warnings and the debug log for those. Reference tokens (`_ref`), which
+the debug log lists in that section, are not listed either: they state the
+reference at a position, not a variant. An empty cell means no called variant went
+unused, not that every position was called. The table does not need `--debug` and
+does not change the other three tables.
+
 Malformed retained GTs fail the affected sample and are reported with a named error;
 the other samples in a cohort or directory can continue. Shared header/FORMAT
 problems can prevent loading an input file. A nonzero process exit and the log must
@@ -155,16 +227,16 @@ be reviewed even when some result files were written.
 `--PDFs` writes reports to `<output prefix>_PDFs/`. Each report preserves the exact
 sample identity used in the TSVs, including suffixes and letter case. 
 
-## Database v2.5.1
+## Database v2.5.2
 
-The packaged [db.tsv](src/rbceq2/resources/db.tsv) is the source of allele definitions
+The packaged [db.tsv](https://github.com/limcintyre/RBCeq2/blob/v2.4.5/src/rbceq2/resources/db.tsv) is the source of allele definitions
 used by inference. It is curated against ISBT definitions and includes explicit
 modelling and nomenclature choices. Package and database versions are reported
 separately by `--version`.
 
 ## Documentation and reporting issues
 
-This README describes the v2.4.4 input and output contract. Longer PDF worked
+This README describes the v2.4.5 input and output contract. Longer PDF worked
 examples attached to earlier releases are historical and may describe earlier
 behavior; use the version-matched contract here when interpreting current output.
 

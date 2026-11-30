@@ -7,14 +7,21 @@ from typing import Any
 import pandas as pd
 from loguru import logger
 from collections import Counter, defaultdict
+from bisect import bisect_left, bisect_right
 from rbceq2.core_logic.constants import (
     COMMON_COLS,
     HOM_REF_DUMMY_QUAL,
     HOM_REF_GTS,
     LANE,
     PAR,
+    WEAK_REFERENCE_DEPTH,
+    WEAK_REFERENCE_GQ,
 )
-from rbceq2.core_logic.filter_semantics import FILTER_VALUE_SEPARATOR
+from rbceq2.core_logic.filter_semantics import (
+    FILTER_VALUE_SEPARATOR,
+    filter_excludes_allele,
+)
+from rbceq2.core_logic.large_variants import untyped_row_can_emit_event
 from rbceq2.core_logic.utils import BeyondLogicError
 from rbceq2.IO.encoders import VariantEncoderFactory
 
@@ -31,6 +38,75 @@ MAX_CONTRADICTED_TOKENS_LOGGED = 4
 
 # What the VCF specification uses for a field that has no value.
 MISSING_FIELD = "."
+
+
+def gvcf_block_end(
+    alt: str, info: str, pos: int, *, context: str
+) -> int | None:
+    """Return the validated inclusive END for a sole gVCF placeholder.
+
+    A placeholder without END remains a point observation. Ordinary and
+    structural variants retain their existing interpretation of INFO.
+
+    Args:
+        alt (str): Native ALT field.
+        info (str): Native INFO field.
+        pos (int): Native one-based POS.
+        context (str): Consumer and locus for a named refusal.
+
+    Returns:
+        int | None: Inclusive block end, or None for a point or non-block row.
+
+    Raises:
+        BeyondLogicError: If a placeholder declares malformed END or bounds.
+    """
+    if alt not in ("<NON_REF>", "<*>"):
+        return None
+    ends = [item for item in str(info).split(";")
+            if item == "END" or item.startswith("END=")]
+    if not ends:
+        return None
+    if len(ends) != 1 or re.fullmatch(r"END=[0-9]+", ends[0]) is None:
+        raise BeyondLogicError(
+            "A gVCF block requires one integer END at or after POS.",
+            context=f"{context}; INFO={info!r}",
+            raised_by="VCF/invalid_gVCF_END",
+        )
+    end = int(ends[0][4:])
+    if pos < 1 or end < pos:
+        raise BeyondLogicError(
+            "A gVCF block requires positive POS and END at or after POS.",
+            context=f"{context}; POS={pos}; END={end}",
+            raised_by="VCF/invalid_gVCF_END",
+        )
+    return end
+
+
+def block_has_non_par(chrom: str, start: int, end: int, build: str) -> bool:
+    """Check whether any covered base lies outside the build's PAR intervals.
+
+    Args:
+        chrom (str): Chromosome without a chr prefix.
+        start (int): Inclusive one-based block start.
+        end (int): Inclusive one-based block end.
+        build (str): Reference genome used to identify PAR intervals.
+
+    Returns:
+        bool: True if an X or Y block covers any non-PAR base.
+    """
+    intervals = PAR.get(build, {}).get(chrom)
+    if intervals is None:
+        return False
+    cursor = start
+    for left, right in sorted(intervals):
+        if right < cursor:
+            continue
+        if left > cursor:
+            return True
+        cursor = max(cursor, right + 1)
+        if cursor > end:
+            return False
+    return cursor <= end
 
 
 def _require_first_gt(
@@ -154,6 +230,56 @@ def _validate_sample_gts(frame: pd.DataFrame, *, context: str) -> None:
         n_alts = len(alt.split(",")) if isinstance(alt, str) and alt not in ("", ".") else 0
         GT = sample_field.split(":", 1)[0] if isinstance(sample_field, str) else ""
         _require_valid_gt(GT, n_alts, context=f"{context}; locus={chrom}:{pos}")
+
+
+def block_depth_and_quality(
+    format_field: str, sample_field: str
+) -> tuple[int | None, int | None]:
+    """Read the depth and genotype quality a reference block states, if any.
+
+    Depth is the block's minimum depth where it gives one, otherwise its depth. A
+    key that is absent, or whose value is missing or not a whole number, reads as
+    None: the block makes no statement, and none is invented for it.
+
+    Args:
+        format_field (str): The row's FORMAT value.
+        sample_field (str): The row's sample value.
+
+    Returns:
+        tuple[int | None, int | None]: Depth and genotype quality.
+
+    Example:
+        >>> block_depth_and_quality("GT:GQ:MIN_DP:PL", "0/0:6:2:0,6,59")
+        (2, 6)
+        >>> block_depth_and_quality("GT:DP", "0/0:.")
+        (None, None)
+    """
+    values = dict(zip(str(format_field).split(":"), str(sample_field).split(":")))
+
+    def whole_number(key: str) -> int | None:
+        value = values.get(key, "")
+        return int(value) if value.isdigit() else None
+
+    depth = whole_number("MIN_DP")
+    if depth is None:
+        depth = whole_number("DP")
+    return depth, whole_number("GQ")
+
+
+def block_is_weak_reference(depth: int | None, quality: int | None) -> bool:
+    """Is either stated value below the level a strict-mode warning reports?
+
+    Args:
+        depth (int | None): Depth the block states, if any.
+        quality (int | None): Genotype quality the block states, if any.
+
+    Returns:
+        bool: True if depth is under WEAK_REFERENCE_DEPTH or quality is under
+        WEAK_REFERENCE_GQ. A value the block does not state is not weak.
+    """
+    return (depth is not None and depth < WEAK_REFERENCE_DEPTH) or (
+        quality is not None and quality < WEAK_REFERENCE_GQ
+    )
 
 
 def gt_of(sample_field: str) -> str:
@@ -467,7 +593,15 @@ class PloidyScan:
         """
         if chrom not in ("X", "Y"):
             return
-        if not is_single_copy(chrom, pos, self.reference_genome):
+        block_end = gvcf_block_end(
+            fields[4], fields[7], pos, context="PloidyScan"
+        )
+        if block_end is not None:
+            if not block_has_non_par(
+                chrom, pos, block_end, self.reference_genome
+            ):
+                return
+        elif not is_single_copy(chrom, pos, self.reference_genome):
             return
         if not samples or len(fields) <= 9:
             return
@@ -481,6 +615,8 @@ class PloidyScan:
             if index >= len(fields):
                 break
             GT = gt_of(fields[index])
+            if block_end is not None and GT != "0":
+                continue
             if not is_haploid_gt(GT) or not gt_names_an_allele(GT):
                 continue
             try:
@@ -559,6 +695,15 @@ class VCF:
             Chromosome -> positions this sample's caller wrote a haploid GT at.
         diploid_loci (dict[str, frozenset[int]]):
             Chromosome -> positions this sample's caller wrote a diploid GT at.
+        gvcf_block_sources (list[dict[str, Any]]):
+            Native block rows retained for audit without dataframe copies.
+        no_filter (bool):
+            Whether the run ignores FILTER. Read only when projecting reference
+            blocks; see project_gvcf_blocks.
+        weak_reference_loci (dict[str, tuple[int | None, int | None]]):
+            'chrom:pos' of each database locus taken as reference from a block
+            whose depth or genotype quality is low, with those two values. For
+            a strict-mode warning only; no result depends on it.
     """
 
     input_vcf: pl.DataFrame | pd.DataFrame
@@ -574,6 +719,13 @@ class VCF:
     haploid_chroms: frozenset[str] = field(init=False)
     haploid_loci: dict[str, frozenset[int]] = field(init=False)
     diploid_loci: dict[str, frozenset[int]] = field(init=False)
+    gvcf_block_sources: list[dict[str, Any]] = field(
+        init=False, default_factory=list
+    )
+    no_filter: bool = False
+    weak_reference_loci: dict[str, tuple[int | None, int | None]] = field(
+        init=False, default_factory=dict
+    )
 
     def __post_init__(self):
         """Handle initialization after data class creation."""
@@ -581,6 +733,7 @@ class VCF:
         _validate_gt_format(self.df, context=f"VCF sample={self.sample}")
         _validate_sample_gts(self.df, context=f"VCF sample={self.sample}")
         self.rename_chrom()
+        self.project_gvcf_blocks()
         # Has to run before remove_home_ref: whether a haploid '0' is a hom ref call
         # depends on the answer, and remove_home_ref is where that row gets dropped.
         # Union rather than preference. The scan sees rows the frame never will, and the
@@ -617,6 +770,154 @@ class VCF:
         object.__setattr__(self, "variants", self.get_variants())
         self._create_phase_sets()
 
+    def project_gvcf_blocks(self) -> None:
+        """Project reference or missing blocks onto covered database loci only.
+
+        Native rows stay in input_vcf and gvcf_block_sources for audit. The
+        processing frame carries no block anchors and invents no interior base:
+        REF is N away from source POS. Overlapping evidence must match exactly;
+        an explicit row overlapping a projection is refused rather than ranked.
+
+        A reference block whose FILTER the caller set to a value that doubts
+        this sample's call does not establish reference. It is projected with
+        its genotype read as missing, so every later stage treats the covered
+        loci exactly as it treats a block the caller wrote as uncalled: default
+        inference still falls back to reference, and strict inference refuses a
+        reference slot that depends on it. The same lookup decides this as for
+        a variant row, so PASS and an unset FILTER keep the block, and an
+        unrecognised value discards it and is named in a warning. The row keeps
+        its FILTER value, and the native row is unchanged in
+        gvcf_block_sources. Nothing is discarded when the run ignores FILTER.
+
+        A reference block that is kept is a measured reference call whatever its
+        depth or genotype quality. Where either is low the loci it covers are
+        noted in weak_reference_loci, which a strict run reports in a warning.
+
+        Raises:
+            BeyondLogicError: If a block has malformed bounds, unsupported GT,
+                or overlapping evidence that cannot be collapsed identically.
+        """
+        if not self.df["ALT"].isin(["<NON_REF>", "<*>"]).any():
+            return
+        blocks = []
+        ordinary = []
+        for row in self.df.to_dict("records"):
+            end = gvcf_block_end(
+                row["ALT"], row["INFO"], int(row["POS"]),
+                context=(f"VCF sample={self.sample}; "
+                         f"locus={row['CHROM']}:{row['POS']}"),
+            )
+            if end is None:
+                ordinary.append(row)
+            else:
+                blocks.append((row, end))
+        if not blocks:
+            return
+        # Database sentinel loci (for example chr:unknown) are not coordinates.
+        # Build the index only when actual blocks require interval projection.
+        targets: dict[str, list[int]] = defaultdict(list)
+        for locus in self.unique_variants:
+            chrom, pos = locus.rsplit(":", 1)
+            if pos.isdigit() and int(pos) > 0:
+                targets[chrom.removeprefix("chr")].append(int(pos))
+        for chrom in targets:
+            targets[chrom] = sorted(set(targets[chrom]))
+        occupied = {(str(row["CHROM"]), int(row["POS"])) for row in ordinary}
+        projected = {}
+        source_rows = []
+        unclassified: set[str] = set()
+        weak_loci: dict[str, tuple[int | None, int | None]] = {}
+        for row, end in blocks:
+            chrom, start = str(row["CHROM"]), int(row["POS"])
+            gt = gt_of(row["SAMPLE"])
+            calls = re.split(r"[/|]", gt)
+            if not (set(calls) == {"0"} or set(calls) == {"."}):
+                raise BeyondLogicError(
+                    "A gVCF block must be wholly reference or wholly missing; "
+                    "a placeholder does not identify an alternate allele.",
+                    context=(f"sample={self.sample}; "
+                             f"block={chrom}:{start}-{end}; GT={gt}"),
+                    raised_by="VCF/unsupported_gVCF_block_GT",
+                )
+            source_rows.append(dict(row))
+            discarded = False
+            if set(calls) == {"0"} and not self.no_filter:
+                discarded, unknown = filter_excludes_allele(str(row["FILTER"]))
+                unclassified.update(unknown)
+            weak = None
+            if set(calls) == {"0"} and not discarded:
+                stated = block_depth_and_quality(row["FORMAT"], row["SAMPLE"])
+                if block_is_weak_reference(*stated):
+                    weak = stated
+            positions = targets.get(chrom, [])
+            covered = positions[
+                bisect_left(positions, start):bisect_right(positions, end)
+            ]
+            logger.debug(
+                f"VCF/gVCF_block_source sample={self.sample}; "
+                f"block={chrom}:{start}-{end}; "
+                f"raw={row!r}; targets={covered}"
+            )
+            for pos in covered:
+                key = chrom, pos
+                projection = dict(row)
+                projection["POS"] = str(pos)
+                projection["REF"] = row["REF"] if pos == start else "N"
+                # END describes the source, not a structural event at target.
+                projection["INFO"] = ";".join(
+                    item for item in str(row["INFO"]).split(";")
+                    if not item.startswith("END=")
+                ) or "."
+                if discarded:
+                    fields = str(row["SAMPLE"]).split(":")
+                    fields[0] = fields[0].replace("0", MISSING_FIELD)
+                    projection["SAMPLE"] = ":".join(fields)
+                projection["_gvcf_block"] = True
+                previous = projected.get(key)
+                if key in occupied or (
+                    previous is not None and previous != projection
+                ):
+                    raise BeyondLogicError(
+                        "Overlapping gVCF evidence cannot be resolved "
+                        "without choosing a row.",
+                        context=f"sample={self.sample}; locus={chrom}:{pos}; "
+                        f"block={start}-{end}",
+                        raised_by="VCF/ambiguous_gVCF_block_overlap",
+                    )
+                projected[key] = projection
+                if weak is not None:
+                    weak_loci[f"{chrom}:{pos}"] = weak
+                logger.debug(
+                    f"VCF/gVCF_block_target sample={self.sample}; "
+                    f"source={chrom}:{start}-{end}; "
+                    f"target={chrom}:{pos}; GT={gt}; REF={projection['REF']}; "
+                    f"FILTER={row['FILTER']}; FORMAT={row['FORMAT']}; "
+                    f"SAMPLE={row['SAMPLE']}"
+                )
+                if discarded:
+                    logger.debug(
+                        f"VCF/gVCF_block_reference_not_established "
+                        f"sample={self.sample}; source={chrom}:{start}-{end}; "
+                        f"target={chrom}:{pos}; FILTER={row['FILTER']}; "
+                        f"GT={gt} read as "
+                        f"{gt.replace('0', MISSING_FIELD)}"
+                    )
+        for value in sorted(unclassified):
+            logger.warning(
+                f"FILTER value '{value}' on a reference block is not in "
+                f"filter_values.tsv, so it was read as a reason not to take the "
+                f"block as reference. Sample: {self.sample}. If it does not mean "
+                "the call is doubtful, classify it there."
+            )
+        for row in ordinary:
+            row["_gvcf_block"] = False
+        self.df = pd.DataFrame(
+            ordinary + list(projected.values()),
+            columns=list(self.df.columns) + ["_gvcf_block"]
+        )
+        self.gvcf_block_sources = source_rows
+        self.weak_reference_loci = weak_loci
+
     def _create_phase_sets(self) -> None:
         """Parses the VCF DataFrame to find phased variants and stores their
         chromosomal ranges (min and max position) by phase set ID.
@@ -628,6 +929,8 @@ class VCF:
         temp_phase_data = {}
 
         df_phased = self.df[self.df["FORMAT"].str.contains("PS", na=False)].copy()
+        if "_gvcf_block" in df_phased:
+            df_phased = df_phased[~df_phased["_gvcf_block"].eq(True)]
 
         df_phased["POS"] = pd.to_numeric(df_phased["POS"])
 
@@ -705,6 +1008,16 @@ class VCF:
             return frozenset()
 
         haploid: set[str] = set()
+        for row in self.gvcf_block_sources:
+            if gt_of(row["SAMPLE"]) == "0":
+                end = gvcf_block_end(
+                    row["ALT"], row["INFO"], int(row["POS"]), context="VCF"
+                )
+                if block_has_non_par(
+                    str(row["CHROM"]), int(row["POS"]),
+                    end, self.reference_genome
+                ):
+                    haploid.add(str(row["CHROM"]))
         for chrom, pos, sample_field in zip(
             self.df["CHROM"], self.df["POS"], self.df["SAMPLE"]
         ):
@@ -832,7 +1145,11 @@ class VCF:
         factory = VariantEncoderFactory()
 
         self.df["variant"] = self.df.apply(
-            lambda row: factory.encode_variant(row), axis=1
+            lambda row: (
+                f"{row['CHROM']}:{row['POS']}_{row['REF']}_{row['ALT']}"
+                if row.get("_gvcf_block", False)
+                else factory.encode_variant(row)
+            ), axis=1
         )
 
     def add_loci(self) -> None:
@@ -863,7 +1180,10 @@ class VCF:
         a property of the file rather than of how far reconciliation has got.
         """
         counts: Counter = Counter()
-        for row in self.df.itertuples(index=False):
+        phase_rows = self.df
+        if "_gvcf_block" in phase_rows:
+            phase_rows = phase_rows[~phase_rows["_gvcf_block"].eq(True)]
+        for row in phase_rows.itertuples(index=False):
             if "|" not in gt_of(row.SAMPLE):
                 continue
             phase_set = phase_set_of(row.FORMAT, row.SAMPLE)
@@ -985,6 +1305,10 @@ class VCF:
         of a given transcript is just wildtype in a genomic reference. ie
         GRCh37/8
 
+        Explicitly missing GTs retain their no-call evidence and never receive
+        synthetic reference tokens. Only an absent locus uses the legacy
+        synthetic reference assumption.
+
         Added variant details (LANE constant) in v2.3.4 after seeing instances
         where 133257521 had a SNP, not ins,
         so lane was created erroneously
@@ -1011,23 +1335,51 @@ class VCF:
                 # TODO blindly adding is problematic,  what if there's just no read
                 # depth - vcf should be forced to report these
                 lane_loci = f"{chrom}:{pos}"
+                rows_here = self.df.loc[self.df.loci == lane_loci]
+                wholly_missing = not rows_here.empty and all(
+                    not gt_names_an_allele(gt_of(sample_field))
+                    for sample_field in rows_here["SAMPLE"]
+                )
+                if wholly_missing:
+                    continue
                 if lane_loci in self.loci:
                     GT = (
                         self.df.loc[self.df.loci == lane_loci, "SAMPLE"]
                         .values[0]
                         .split(":")[0]
                     )
-                    rows_here = self.df.loc[self.df.loci == lane_loci]
                     alts_here = set(
                         zip(rows_here["REF"].tolist(), rows_here["ALT"].tolist())
                     )
+                    ref = rows_here["REF"].values[0]
+                    alt = rows_here["ALT"].values[0]
+                    alternates = alt.split(",")
+                    has_placeholder = any(
+                        allele in ("<NON_REF>", "<*>") for allele in alternates
+                    )
+                    if has_placeholder:
+                        concrete = [
+                            (index, allele)
+                            for index, allele in enumerate(alternates, start=1)
+                            if allele not in ("<NON_REF>", "<*>")
+                        ]
+                        if len(alternates) != 2 or len(concrete) != 1:
+                            continue
+                        alt_index, alt = concrete[0]
+                        if GT not in (
+                            f"0/{alt_index}", f"{alt_index}/0",
+                            f"0|{alt_index}", f"{alt_index}|0",
+                        ):
+                            continue
+                        # The uncalled placeholder contributes no allele. Use a
+                        # binary GT only for the synthetic reference partner;
+                        # preserve the original row's ALT indices and evidence.
+                        GT = recode_gt_for_alt_index(GT, alt_index)
                     if (
                         GT.startswith(("0/1", "0|1", "1/0", "1|0"))
                         and len(alts_here) == 1
                     ):
-                        # HET and not multi allelic = ref
-                        ref = self.df.loc[self.df.loci == lane_loci, "REF"].values[0]
-                        alt = self.df.loc[self.df.loci == lane_loci, "ALT"].values[0]
+                        # A HET with one concrete lane ALT has a ref partner.
                         lane = LANE[f"chr{chrom}"][pos]
                         if f"{ref}_{alt}" == lane or lane == "no_ALT":
                             original_row = (
@@ -1035,12 +1387,14 @@ class VCF:
                             )
 
                             ref_row = original_row.copy()
+                            if "_gvcf_block" in ref_row:
+                                ref_row["_gvcf_block"] = False
                             ref_row["variant"] = f"{lane_loci}_ref"
                             ref_row["ALT"] = original_row[
                                 "REF"
                             ]  # ALT becomes the original REF
 
-                            gt_field = ref_row["SAMPLE"].split(":")[0]
+                            gt_field = GT
                             if "|" in gt_field:
                                 flipped_gt = "|".join(reversed(gt_field.split("|")))
                             elif "/" in gt_field:
@@ -1051,9 +1405,10 @@ class VCF:
                             sample_fields = ref_row["SAMPLE"].split(":")
                             sample_fields[0] = flipped_gt
                             ref_row["SAMPLE"] = ":".join(sample_fields)
-                            self.df.loc[self.df.loci == lane_loci, "variant"] = (
-                                f"{lane_loci}_{lane}"
-                            )
+                            if not has_placeholder:
+                                self.df.loc[self.df.loci == lane_loci, "variant"] = (
+                                    f"{lane_loci}_{lane}"
+                                )
                             new_rows.append(ref_row)
                 else:
                     new_lanes[lane_loci] = (
@@ -1078,7 +1433,12 @@ class VCF:
             self.df = pd.concat([self.df, pd.DataFrame(new_rows)], ignore_index=True)
         if new_lanes:
             new_lanes_df = pd.DataFrame.from_dict(new_lanes, orient="index")
-            new_lanes_df.columns = self.df.columns
+            new_lanes_df.columns = [
+                column for column in self.df.columns if column != "_gvcf_block"
+            ]
+            if "_gvcf_block" in self.df:
+                new_lanes_df["_gvcf_block"] = False
+                new_lanes_df = new_lanes_df.reindex(columns=self.df.columns)
             self.df = pd.concat([self.df, new_lanes_df])
 
     def get_variants(self) -> dict[str, str]:
@@ -1322,7 +1682,11 @@ def filter_VCF_to_BG_variants(df: pl.DataFrame, unique_variants) -> pd.DataFrame
     massive_vars = set(
         df.filter((df["ALT"].str.contains("<")) | (df["ALT"].str.contains(">")))["LOCI"]
     )
-    neighbours = find_phased_neighbors(df)
+    # Interval block anchors supply no neighbouring concrete phased variant.
+    is_block = pl.col("ALT").is_in(["<NON_REF>", "<*>"]) & (
+        pl.col("INFO").str.contains(r"(?:^|;)END(?:=|;|$)").fill_null(False)
+    )
+    neighbours = find_phased_neighbors(df.filter(~is_block))
     merged_set = neighbours | unique_variants | large_vars | massive_vars
     filtered_df = df.filter(pl.col("LOCI").is_in(merged_set))
     if filtered_df.height == 0:
@@ -1418,6 +1782,65 @@ def parse_positions(db_col: str) -> list[int]:
     return positions
 
 
+def plain_gvcf_block_end(info: str, pos: int) -> int | None:
+    """Read END from the commonest gVCF block row without full validation.
+
+    A reference-confidence file is almost entirely block rows whose INFO is
+    exactly 'END=<digits>', and read_vcf visits every one of them. This
+    answers only that shape, and only when the bounds are valid. Anything else
+    returns None and must go to gvcf_block_end, which holds the complete rules
+    and names every refusal. The caller has already established that ALT is a
+    sole placeholder.
+
+    Args:
+        info (str): Native INFO field.
+        pos (int): Native one-based POS.
+
+    Returns:
+        int | None: Inclusive block end, or None where this shape does not
+        apply and gvcf_block_end must decide.
+    """
+    if not info.startswith("END="):
+        return None
+    value = info[4:]
+    # ASCII only, matching the '[0-9]+' that gvcf_block_end requires.
+    if not (value.isascii() and value.isdigit()):
+        return None
+    end = int(value)
+    if pos < 1 or end < pos:
+        return None
+    return end
+
+
+def sorted_disjoint_bounds(
+    intervals: dict[str, list[Interval]]
+) -> dict[str, tuple[list[int], list[int]]]:
+    """Index intervals for a logarithmic overlap test, where that is safe.
+
+    build_intervals returns each chromosome's intervals merged and sorted. For
+    such a list, a block overlaps some interval exactly when it overlaps the
+    last interval starting at or before the block's end, so one bisection
+    replaces a scan. A chromosome whose list is not sorted and disjoint is
+    left out, and the caller keeps the scan for it.
+
+    Args:
+        intervals (dict[str, list[Interval]]): Per chromosome windows.
+
+    Returns:
+        dict[str, tuple[list[int], list[int]]]: Starts and ends per indexed
+        chromosome, in ascending order.
+    """
+    bounds = {}
+    for chrom, ivals in intervals.items():
+        if all(iv.start <= iv.end for iv in ivals) and all(
+            before.end < after.start for before, after in zip(ivals, ivals[1:])
+        ):
+            bounds[chrom] = (
+                [iv.start for iv in ivals], [iv.end for iv in ivals]
+            )
+    return bounds
+
+
 def build_intervals(
     db: pd.DataFrame, genome: str, flank: int = 500_000
 ) -> dict[str, list[Interval]]:
@@ -1467,6 +1890,63 @@ def variant_in_intervals(
     return False
 
 
+def placeholder_row_carries_no_evidence(
+    ref: str, alt: str, info: str, fmt: str, min_size: int
+) -> bool:
+    """Is this a placeholder row that nothing downstream can use?
+
+    A reference-confidence file writes every small variant with a placeholder
+    allele beside the real one, for example 'C,<NON_REF>'. The symbolic test in
+    row_is_wanted keeps all of them, tens of thousands per sample, although away
+    from a database locus only two readers can use such a row: the structural
+    reader, when a sequence reaches --min_size, and the phase set bookkeeping,
+    when the row names a phase set.
+
+    True only when both are ruled out, and every doubtful shape answers False:
+
+    - the ALT must be plain sequence alleles beside the placeholder. A row that
+      is only the placeholder is a block, and any other symbolic, breakend or
+      spanning allele is left alone.
+    - INFO must name no structural type, because the structural reader types a
+      row from INFO before it looks at the sequences.
+    - FORMAT must carry no phase set. reconcile_duplicate_rows counts the rows of
+      each phase set over the whole frame, so a phased row is evidence there
+      wherever it sits.
+    - untyped_row_can_emit_event, the structural reader's own rule, must say the
+      row emits nothing at this threshold.
+
+    Args:
+        ref (str): REF field.
+        alt (str): ALT field.
+        info (str): INFO field.
+        fmt (str): FORMAT field.
+        min_size (int): The run's --min_size.
+
+    Returns:
+        bool: True if the row can be discarded without changing any result.
+
+    Example:
+        >>> placeholder_row_carries_no_evidence("A", "C,<NON_REF>", ".", "GT:GQ", 10)
+        True
+        >>> placeholder_row_carries_no_evidence("A", "C,<NON_REF>", ".", "GT:PS", 10)
+        False
+        >>> placeholder_row_carries_no_evidence("A", "C", ".", "GT:GQ", 10)
+        False
+    """
+    alleles = alt.split(",")
+    concrete = [allele for allele in alleles if allele not in ("<NON_REF>", "<*>")]
+    if not concrete or len(concrete) == len(alleles):
+        return False
+    sequence = set("ACGTNacgtn")
+    if not ref or not set(ref) <= sequence:
+        return False
+    if any(not allele or not set(allele) <= sequence for allele in concrete):
+        return False
+    if "SVTYPE" in info or "PS" in fmt:
+        return False
+    return not untyped_row_can_emit_event(ref, alt, min_size)
+
+
 def row_is_wanted(
     chrom: str,
     pos: int,
@@ -1474,13 +1954,21 @@ def row_is_wanted(
     alt: str,
     fmt: str,
     unique_variants: set[str],
+    info: str = ".",
+    min_size: int | None = None,
 ) -> bool:
     """Will filter_VCF_to_BG_variants keep this row? Answered from the raw line.
 
     Everything that function decides *after* parsing is decidable *before* it, and doing it
     here rather than there is the difference between parsing thousands of rows and parsing
-    hundreds of thousands. The set kept is a superset of what it goes on to select, so the
-    end result is identical - this only stops rows being parsed to be thrown away.
+    hundreds of thousands. Without min_size the set kept is a superset of what it goes on
+    to select, so the end result is identical - this only stops rows being parsed to be
+    thrown away.
+
+    With min_size it also discards the placeholder rows of a reference-confidence file
+    that filter_VCF_to_BG_variants would keep for their symbolic ALT but that no reader
+    can use. See placeholder_row_carries_no_evidence for the rule and why the result is
+    still identical.
 
     Why it matters: read_vcf's interval test keeps anything within 500kb of a database
     position, which is sparse for a genotyping array but dense for a jointly called cohort.
@@ -1509,18 +1997,25 @@ def row_is_wanted(
         alt (str): ALT field.
         fmt (str): FORMAT field.
         unique_variants (set[str]): Database loci as 'chrom:pos'.
+        info (str): INFO field. Only read when min_size is given.
+        min_size (int | None): The run's --min_size. None keeps every row with a
+            symbolic ALT, which is what every caller written before it gets.
 
     Returns:
         bool: True if the row can still be needed once the frame is parsed.
     """
-    return (
+    if (
         f"{chrom}:{pos}" in unique_variants
         or len(ref) > 50
         or len(alt) > 50
-        or "<" in alt
-        or ">" in alt
         or (chrom == "9" and "PS" in fmt)
-    )
+    ):
+        return True
+    if "<" not in alt and ">" not in alt:
+        return False
+    if min_size is None:
+        return True
+    return not placeholder_row_carries_no_evidence(ref, alt, info, fmt, min_size)
 
 
 def read_vcf(
@@ -1528,6 +2023,7 @@ def read_vcf(
     intervals: dict[str, list[Interval]],
     unique_variants: set[str] | None = None,
     ploidy_scan: PloidyScan | None = None,
+    min_size: int | None = None,
 ) -> pl.DataFrame:
     """Stream a VCF, keep only relevant lines, return as Polars DataFrame.
     read a VCF file using polars while preserving the header and sample names.
@@ -1539,7 +2035,9 @@ def read_vcf(
     Two filters, not one, and the second is optional. The interval test is a coarse bound -
     anything within 500kb of a database position - and on its own it is only cheap when the
     caller wrote sparsely. Supplying unique_variants adds the fine test, row_is_wanted,
-    which is the same decision filter_VCF_to_BG_variants makes once the frame exists. It
+    matching filter_VCF_to_BG_variants after parsing. Sole-placeholder END
+    blocks instead need a covered database coordinate. Chromosome-copy scanning
+    still observes their native extent before this filter. It
     changes nothing about the result and a great deal about how much is parsed to get there;
     see row_is_wanted for the measurements.
 
@@ -1555,10 +2053,23 @@ def read_vcf(
         ploidy_scan (PloidyScan | None): Collects constitutional haploidy evidence as the
             file goes past, before either filter can discard it. None skips the scan
             entirely, which is what every caller written before it did.
+        min_size (int | None): The run's --min_size, passed to row_is_wanted so that
+            placeholder rows no reader can use are not parsed. None keeps them all.
+            Ignored without unique_variants.
 
     Returns:
         pl.DataFrame: DataFrame containing the VCF data."""
 
+    block_targets: dict[str, list[int]] = defaultdict(list)
+    if unique_variants is not None:
+        for locus in unique_variants:
+            chrom, position = locus.rsplit(":", 1)
+            if position.isdigit() and int(position) > 0:
+                block_targets[chrom.removeprefix("chr")].append(int(position))
+        for chrom in block_targets:
+            block_targets[chrom] = sorted(set(block_targets[chrom]))
+
+    interval_bounds = sorted_disjoint_bounds(intervals)
     open_func = gzip.open if vcf_path.endswith(".gz") else open
     header = None
     samples: list[str] = []
@@ -1580,7 +2091,34 @@ def read_vcf(
             # PloidyScan. Costs one string comparison on every non-X/Y row.
             if ploidy_scan is not None:
                 ploidy_scan.observe(chrom, pos, samples, fields)
-            if not variant_in_intervals(chrom, pos, intervals):
+            # Nearly every row of a reference-confidence file is a plain
+            # block, so that shape is read directly. Every other row goes
+            # through the full validation, which also names any refusal.
+            block_end = None
+            if fields[4] in ("<NON_REF>", "<*>"):
+                block_end = plain_gvcf_block_end(fields[7], pos)
+            if block_end is None:
+                block_end = gvcf_block_end(
+                    fields[4], fields[7], pos,
+                    context=f"read_vcf locus={chrom}:{pos}"
+                )
+            if block_end is not None:
+                bounds = interval_bounds.get(chrom)
+                if bounds is not None:
+                    index = bisect_right(bounds[0], block_end) - 1
+                    if index < 0 or bounds[1][index] < pos:
+                        continue
+                elif not any(pos <= iv.end and block_end >= iv.start
+                             for iv in intervals.get(chrom, ())):
+                    continue
+                # PloidyScan already saw the native extent. Only blocks at a
+                # database coordinate need sample-frame parsing and projection.
+                if unique_variants is not None:
+                    positions = block_targets.get(chrom, [])
+                    index = bisect_left(positions, pos)
+                    if index == len(positions) or positions[index] > block_end:
+                        continue
+            elif not variant_in_intervals(chrom, pos, intervals):
                 continue
             if unique_variants is not None and not row_is_wanted(
                 chrom,
@@ -1591,6 +2129,8 @@ def read_vcf(
                 # so an empty string is the right answer rather than an IndexError.
                 fields[8] if len(fields) > 8 else "",
                 unique_variants,
+                fields[7] if len(fields) > 7 else ".",
+                min_size,
             ):
                 continue
             rows.append(line)
