@@ -521,7 +521,7 @@ class BloodGroup:
             self.filtered_out[filter_name].append(allele)
         if to_remove and not self.alleles[allele_type]:
             logger.warning(
-                f"all alleles removed (will revert to reference): {self.sample} {self.type} {filter_name}"
+                f"all alleles removed: {self.sample} {self.type} {filter_name}"
             )
 
 

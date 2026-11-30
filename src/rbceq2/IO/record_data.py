@@ -371,17 +371,10 @@ def report_no_call_summary(
 ) -> None:
     """Warn, once per run, about database loci the caller did not call.
 
-    A no-call means the alleles that need that locus could not be confirmed, so they were
-    excluded (see remove_alleles_with_no_call_variants) and the call fell back to the
-    reference allele. That is the same contract every other missing-data path in RBCeq2
-    follows - a hom ref row is dropped, a non-PASS variant is dropped, a low depth variant
-    is dropped, and in each case the result reverts to reference. Applying it silently is
-    the problem: a probe that fails in most samples produces confident wildtype calls for
-    all of them with nothing in the normal log to say so.
-
-    Worth reading carefully at an antithetical locus, where 'reverted to reference' is a
-    positive claim about an antigen rather than an absence - GYPB*04 asserts s+, it does
-    not mean 'no S/s result'.
+    Each count records samples with an uncalled genotype at the indicated locus.
+    A candidate allele that requires that variant is excluded under
+    no_call_at_defining_variant. The genotype table gives the final result for
+    each sample and blood group.
 
     Real example, from a 1000 Genomes microarray call set of 2318 samples, where the FY
     GATA probe had failed almost completely:
@@ -402,11 +395,13 @@ def report_no_call_summary(
     if not no_calls or not samples_processed:
         return
 
+    count = len(no_calls)
+    subject = "1 database locus was" if count == 1 else f"{count} database loci were"
     logger.warning(
-        f"{len(no_calls)} database loci were not called in at least one sample. The "
-        f"alleles that need them were excluded (no_call_at_defining_variant) and the "
-        f"call reverted to reference, so missing or low quality data is reported as "
-        f"wildtype. Check these before trusting the affected blood groups:"
+        f"{subject} not called in at least one sample. "
+        "Candidate alleles requiring an uncalled variant are excluded under "
+        "no_call_at_defining_variant. An uncalled genotype provides no evidence "
+        "for the reference allele. See the genotype table for the reported call."
     )
     ranked = sorted(no_calls.items(), key=lambda kv: (-len(kv[1]), kv[0]))
     for (bg_name, variant), samples in ranked:

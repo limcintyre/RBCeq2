@@ -168,9 +168,7 @@ class TestBloodGroup(unittest.TestCase):
                 [self.allele1, self.allele2], "test_filter"
             )
         )
-        self.assertEqual(len(msgs), 1)
-        self.assertIn("all alleles removed", msgs[0])
-        self.assertIn("test_filter", msgs[0])
+        self.assertEqual(msgs, ["all alleles removed: sample1 A test_filter"])
 
     def test_remove_alleles_silent_when_it_removed_nothing(self) -> None:
         """A filter that removed nothing must not be blamed for an already empty group.

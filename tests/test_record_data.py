@@ -41,6 +41,11 @@ class TestReportNoCallSummary(unittest.TestCase):
         self.assertEqual(len(self.messages), 3)
         self.assertIn("2 database loci were not called", self.messages[0])
         self.assertIn("no_call_at_defining_variant", self.messages[0])
+        self.assertNotIn("the call reverted to reference", self.messages[0])
+        self.assertIn(
+            "An uncalled genotype provides no evidence for the reference allele.",
+            self.messages[0],
+        )
 
     def test_loci_are_ranked_worst_first(self) -> None:
         """The dead probe is the point of the warning, so it goes at the top."""
@@ -58,6 +63,7 @@ class TestReportNoCallSummary(unittest.TestCase):
 
     def test_rate_is_reported_against_samples_processed(self) -> None:
         report_no_call_summary({("FY", "1:159174683_T_C"): {"s1", "s2", "s3"}}, 4)
+        self.assertIn("1 database locus was not called", self.messages[0])
         self.assertIn("no call in 3/4 samples (75.0%)", self.messages[1])
 
     def test_majority_failure_is_called_out(self) -> None:
