@@ -4,7 +4,7 @@
       <h1>RBCeq2: blood group allele inference</h1>
     </td>
     <td align="right">
-      <img src="https://raw.githubusercontent.com/limcintyre/RBCeq2/v2.4.5/images/Lifeblood-R_Primary_Keyline_RGB.jpg" alt="Lifeblood Logo" width="150">
+      <img src="images/Lifeblood-R_Primary_Keyline_RGB.jpg" alt="Lifeblood Logo" width="150">
     </td>
   </tr>
 </table>
