@@ -31,8 +31,9 @@ authors:
     affiliation: "Australian Red Cross Lifeblood"
 title: "RBCeq2"
 version: 2.4.5
-url: "https://github.com/liammcintyre/RBCeq2"
-repository-code: "https://github.com/liammcintyre/RBCeq2.git"
+date-released: 2026-11-30
+url: "https://github.com/limcintyre/RBCeq2"
+repository-code: "https://github.com/limcintyre/RBCeq2.git"
 license: MIT
 keywords: [bioinformatics, blood-group, genomics]
 type: software

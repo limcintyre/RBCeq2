@@ -4,7 +4,7 @@
       <h1>RBCeq2: blood group allele inference</h1>
     </td>
     <td align="right">
-      <img src="images/Lifeblood-R_Primary_Keyline_RGB.jpg" alt="Lifeblood Logo" width="150">
+      <img src="https://raw.githubusercontent.com/limcintyre/RBCeq2/v2.4.5/images/Lifeblood-R_Primary_Keyline_RGB.jpg" alt="Lifeblood Logo" width="150">
     </td>
   </tr>
 </table>
@@ -12,7 +12,7 @@
 > [!WARNING]
 > NOT FOR CLINICAL USE
 
-## Version v2.4.5 (development)
+## Version v2.4.5
 
 RBCeq2 infers blood-group genotypes and phenotypes from supplied variant calls using
 the curated ISBT allele definitions distributed with the package. Deterministic
@@ -21,11 +21,10 @@ and named exclusions behind the result.
 
 ## Install and run
 
-Python 3.12 or newer is required. Version 2.4.5 is in development; the commands
-below install this checkout from the repository root, not a published release.
+Python 3.12 or newer is required.
 
 ```bash
-python -m pip install .
+python -m pip install rbceq2==2.4.5
 rbceq2 --version
 rbceq2 --vcf sample.vcf.gz --out result --reference_genome GRCh38 --debug
 ```
@@ -56,12 +55,12 @@ Use `rbceq2 --help` for all current options. Useful switches include:
 ## Input contract
 
 Provide genotyped VCF or gVCF calls from an upstream caller, with its calling and
-coverage QC completed. The v2.4.5 development code handles unspecified ALT
-placeholders such as `<NON_REF>`/`<*>` and projects reference/no-call blocks onto
-database loci. This does not establish coverage outside the supplied records or
-make different callers' outputs equivalent. See the strict-mode limitations below.
-The published v2.4.4 release does not include this native gVCF handling; use the
-caller's final genotyped VCF with that release.
+coverage QC completed. From v2.4.5 the tool handles unspecified ALT placeholders
+such as `<NON_REF>`/`<*>` and projects reference/no-call blocks onto database loci.
+This does not establish coverage outside the supplied records or make different
+callers' outputs equivalent. See the strict-mode limitations below. Releases before
+v2.4.5 do not include this native gVCF handling; use the caller's final genotyped
+VCF with those.
 
 GT must be the first FORMAT key when the row is used for inference. Called indices
 must refer to REF (`0`) or an ALT declared by that row. Missing alleles use `.`.
@@ -123,15 +122,17 @@ this too.
 
 A no-call such as `.`, `./.`, or a partial missing GT becomes `NO_DATA` and alleles
 requiring that uncalled variant are excluded by name. All nonmissing indices must
-still be valid for the row.
+still be valid for the row. The no-call summary lists the affected loci and the
+number of samples with a no-call at each. Read the genotype table for each
+sample’s reported result.
 
 **A reference output does not establish sequencing coverage.** Missing records can
 lead to reference defaults, and a no-call can still reach a reference fallback when
 no candidate remains. Inspect the debug evidence and exclusions; a fallback is not
 a measured homozygous-reference call.
 
-The `--strict` option is available in v2.4.5 development code, not the published
-v2.4.4 release. It applies to ordinary VCF and gVCF input. Its defensible meaning
+The `--strict` option is new in v2.4.5. It applies to ordinary VCF and gVCF
+input. Its defensible meaning
 is **"reference is not established by this input"**; it does not establish that an
 assay failed or that there were no reads.
 
@@ -149,8 +150,9 @@ loci; the loci themselves are in the debug log. Neither changes a result.
   quality under 5. The block is still read as a measured reference call.
 - Database loci that the input leaves uncalled and that led to no refusal. Strict
   mode refuses a reference slot only where the reference allele itself depends on
-  an uncalled locus. An allele defined at another uncalled locus is neither
-  confirmed nor excluded, and the blood group is reported from what was called.
+  an uncalled locus. At another uncalled locus, the input cannot establish
+  whether the sample carries an allele defined there. The reported genotype
+  uses the remaining evidence.
 
 **Missing genotypes have different possible origins.** A cohort merge can insert
 `./.` when a sample's input file has no record at a site. Such an entry does not
@@ -227,14 +229,14 @@ sample identity used in the TSVs, including suffixes and letter case.
 
 ## Database v2.5.2
 
-The packaged [db.tsv](src/rbceq2/resources/db.tsv) is the source of allele definitions
+The packaged [db.tsv](https://github.com/limcintyre/RBCeq2/blob/v2.4.5/src/rbceq2/resources/db.tsv) is the source of allele definitions
 used by inference. It is curated against ISBT definitions and includes explicit
 modelling and nomenclature choices. Package and database versions are reported
 separately by `--version`.
 
 ## Documentation and reporting issues
 
-This README describes the v2.4.5 development input and output contract. Longer PDF worked
+This README describes the v2.4.5 input and output contract. Longer PDF worked
 examples attached to earlier releases are historical and may describe earlier
 behavior; use the version-matched contract here when interpreting current output.
 
