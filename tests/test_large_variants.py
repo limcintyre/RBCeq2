@@ -7,6 +7,7 @@ from rbceq2.core_logic.large_variants import (
     SvEvent,
     SvMatcher,
     MatchResult,
+    ConfidenceInterval,
     _parse_info,
     _is_large_indel,
     SvReader,
@@ -92,10 +93,16 @@ class TestSvDef(unittest.TestCase):
 
 
 class TestSvMatcher(unittest.TestCase):
-    def setUp(self):
-        self.matcher = SvMatcher()
+    """The matcher on made-up figures.
 
-    def _make_event(self, pos, end, svtype, length):
+    Rows of named samples through the matcher are in
+    test_sv_matcher_worked_examples.py.
+    """
+
+    def setUp(self):
+        self.matcher = SvMatcher(forms={})
+
+    def _make_event(self, pos, end, svtype, length, **more):
         return SvEvent(
             chrom="1",
             pos=pos,
@@ -107,51 +114,64 @@ class TestSvMatcher(unittest.TestCase):
             qual=".",
             variant="var1",
             info={},
+            **more,
         )
 
-    def test_compatibility(self):
+    def test_a_row_of_another_kind_is_not_matched(self):
         db = SvDef("1", 100, "DEL", 100, "raw")
         ev_del = self._make_event(100, 200, "DEL", -100)
         ev_ins = self._make_event(100, 100, "INS", 100)
 
-        self.assertTrue(self.matcher.compatible(db, ev_del))
-        self.assertFalse(self.matcher.compatible(db, ev_ins))
+        self.assertIsNotNone(self.matcher.fit(db, ev_del))
+        self.assertIsNone(self.matcher.fit(db, ev_ins))
 
-    def test_intervals_overlap(self):
-        # DB: 100-200 (Len 100)
+    def test_the_same_row_is_at_distance_zero(self):
+        db = SvDef("1", 100, "DEL", 100, "raw")
+        ev = self._make_event(100, 200, "DEL", -100)
+
+        found = self.matcher.fit(db, ev)
+        self.assertEqual((found.distance, found.pos_delta, found.len_delta), (0, 0, 0))
+        self.assertEqual(found.matched_by, "token")
+        self.assertIsNone(found.form)
+
+    def test_distance_is_start_difference_plus_length_difference(self):
+        # 100 bp definition: start within 200 bp, length within 20 bp.
+        db = SvDef("1", 1000, "DEL", 100, "raw")
+        ev = self._make_event(1030, 1145, "DEL", -115)
+
+        found = self.matcher.fit(db, ev)
+        self.assertEqual(
+            (found.pos_delta, found.len_delta, found.distance), (30, 15, 45)
+        )
+
+    def test_length_limit_is_a_fifth_of_the_definition(self):
         db = SvDef("1", 100, "DEL", 100, "raw")
 
-        # EV: 150-250 (Overlap 50bp -> 50% of DB, 50% of EV) -> Should Pass
-        ev_overlap = self._make_event(150, 250, "DEL", -100)
-        self.assertTrue(self.matcher._intervals_overlap(db, ev_overlap))
+        def fitted(end, length):
+            return self.matcher.fit(db, self._make_event(100, end, "DEL", length))
 
-        # EV: 300-400 (No overlap)
-        ev_no = self._make_event(300, 400, "DEL", -100)
-        self.assertFalse(self.matcher._intervals_overlap(db, ev_no))
+        self.assertIsNotNone(fitted(220, -120))
+        self.assertIsNone(fitted(221, -121))
+        self.assertIsNone(fitted(400, -300))
 
-    def test_scoring_perfect(self):
+    def test_overlap_and_reported_interval_give_no_allowance(self):
+        # 10 kb definition and a row 301 bp after it, of the same length. The
+        # two overlap by 97% and the row reports a wide confidence interval.
+        # Neither widens the 300 bp limit on the start.
+        db = SvDef("1", 100000, "DEL", 10000, "raw")
+        wide = ConfidenceInterval(left=-5000, right=5000)
+        said = dict(cipos=wide, ciend=wide)
+        inside = self._make_event(100300, 110300, "DEL", -10000, **said)
+        outside = self._make_event(100301, 110301, "DEL", -10000, **said)
+
+        self.assertIsNotNone(self.matcher.fit(db, inside))
+        self.assertIsNone(self.matcher.fit(db, outside))
+
+    def test_a_definition_no_row_is_matched_to_has_no_entry(self):
         db = SvDef("1", 100, "DEL", 100, "raw")
-        ev = self._make_event(100, 200, "DEL", -100)  # Perfect match
+        far = self._make_event(5000, 5100, "DEL", -100)
 
-        score, pos_d, len_d = self.matcher.score(db, ev)
-        self.assertEqual(pos_d, 0)
-        self.assertEqual(len_d, 0)
-        # Bonus applied for overlap?
-        # Score = (0) + (0) - 0.5 = -0.5 -> max(0, -0.5) = 0.0
-        self.assertEqual(score, 0.0)
-
-    def test_scoring_mismatch_length(self):
-        # DB: 100bp.
-        # EV: 300bp (Overlap=True).
-        # Max Length = 300.
-        # Tolerance (Overlap) = 50% of 300 = 150bp.
-        # Delta = 200bp.
-        # 200 > 150 -> Reject (inf)
-        db = SvDef("1", 100, "DEL", 100, "raw")
-        ev = self._make_event(100, 400, "DEL", -300) # Length 300
-        
-        score, _, _ = self.matcher.score(db, ev)
-        self.assertEqual(score, float("inf"))
+        self.assertEqual(self.matcher.match([db], [far]), [])
 
 
 class TestReader(unittest.TestCase):
@@ -250,42 +270,44 @@ class TestReader(unittest.TestCase):
 
 class TestSelection(unittest.TestCase):
     def test_select_best_per_vcf(self):
-        db = SvDef("1", 100, "DEL", 100, "raw", id="allele1")
+        near = SvDef("1", 100, "DEL", 100, "raw", id="allele1")
+        far = SvDef("1", 110, "DEL", 110, "raw2", id="allele2")
         ev = SvEvent("1", 100, 200, "DEL", -100, "", "", "", "v1", {})
 
-        # Match 1: Perfect
-        m1 = MatchResult(db, ev, score=0.0, pos_delta=0, len_delta=0, variant="v1")
-        # Match 2: Worse score
-        m2 = MatchResult(db, ev, score=0.5, pos_delta=10, len_delta=10, variant="v1")
+        # The same row matched to two definitions: one at its position and
+        # length, one 10 bp away and 10 bp longer.
+        m1 = MatchResult(near, ev, distance=0, pos_delta=0, len_delta=0, variant="v1")
+        m2 = MatchResult(far, ev, distance=20, pos_delta=10, len_delta=10, variant="v1")
 
-        matches = [m1, m2]
-        best = select_best_per_vcf(matches)
+        for matches in ([m1, m2], [m2, m1]):
+            best = select_best_per_vcf(matches)
+            self.assertEqual(len(best), 1)
+            self.assertEqual(best[0], m1)
 
-        self.assertEqual(len(best), 1)
-        self.assertEqual(best[0], m1)
-
-    def test_select_best_tie_breaking(self):
+    def test_select_best_equal_distance_goes_by_allele_name(self):
         db1 = SvDef("1", 100, "DEL", 100, "raw", id="A")
         db2 = SvDef("1", 100, "DEL", 100, "raw", id="B")
         ev = SvEvent("1", 100, 200, "DEL", -100, "", "", "", "v1", {})
 
-        # Tie in score
-        # m1 has better POS delta
-        m1 = MatchResult(db1, ev, score=0.1, pos_delta=2, len_delta=20, variant="v1")
-        # m2 has better LEN delta
-        m2 = MatchResult(db2, ev, score=0.1, pos_delta=20, len_delta=2, variant="v1")
+        # Equal distance, made of start on one and of length on the other.
+        # Neither start nor length is preferred; the allele name decides.
+        m1 = MatchResult(db1, ev, distance=22, pos_delta=2, len_delta=20, variant="v1")
+        m2 = MatchResult(db2, ev, distance=22, pos_delta=20, len_delta=2, variant="v1")
 
-        # Default delta_weight=0.5 -> equal weight.
-        # m1 combined: 2/20 (0.1) + 20/20 (1.0) = 0.55 avg (roughly)
-        # m2 combined: 20/20 (1.0) + 2/20 (0.1) = 0.55 avg
+        for matches in ([m2, m1], [m1, m2]):
+            best = select_best_per_vcf(matches)
+            self.assertEqual(len(best), 1)
+            self.assertEqual(best[0].db.id, "A")
 
-        # If identical, it breaks on DB ID.
-        matches = [m2, m1]
-        best = select_best_per_vcf(matches, tie_tol=0.0)
+    def test_each_row_keeps_its_own_match(self):
+        db = SvDef("1", 100, "DEL", 100, "raw", id="A")
+        first = SvEvent("1", 100, 200, "DEL", -100, "", "", "", "v1", {})
+        second = SvEvent("1", 900, 1000, "DEL", -100, "", "", "", "v2", {})
+        m1 = MatchResult(db, first, distance=0, pos_delta=0, len_delta=0, variant="v1")
+        m2 = MatchResult(db, second, distance=5, pos_delta=5, len_delta=0, variant="v2")
 
-        self.assertEqual(len(best), 1)
-        # Expect A because sorted by DB ID if math is perfectly tied
-        self.assertEqual(best[0].db.id, "A")
+        best = select_best_per_vcf([m2, m1])
+        self.assertEqual([m.variant for m in best], ["v1", "v2"])
 
 
 if __name__ == "__main__":

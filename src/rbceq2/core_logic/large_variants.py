@@ -4,7 +4,7 @@ from __future__ import annotations
 import importlib.resources
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Iterator, Protocol, runtime_checkable
+from typing import Iterator, Mapping, Protocol, runtime_checkable
 
 import pandas as pd
 from rbceq2.core_logic.utils import BeyondLogicError
@@ -597,66 +597,84 @@ def load_forms(
 
 @dataclass(slots=True)
 class MatchResult:
-    """A single best match between a DB definition and a VCF event.
+    """One row matched to one definition.
 
     Attributes:
         db (SvDef): Database definition that was matched.
-        vcf (SvEvent): VCF structural variant event selected as the match.
-        score (float): Composite score (lower is better).
-        pos_delta (int): Absolute difference in positions (bp).
-        len_delta (int): Absolute difference in lengths (bp).
+        vcf (SvEvent): The row selected as the match.
+        distance (int): How far the row is from what it was matched to, in bp:
+            ``pos_delta + len_delta``. Lower is closer.
+        pos_delta (int): Difference in start, in bp. From the definition's
+            token when the row met the criteria from the token; from the
+            form's range of starts (0 inside it) when it fitted a form.
+        len_delta (int): Difference in length, in bp, measured the same way.
+        variant (str): The row as the variant table writes it.
+        form (SvForm | None): The recorded form the row fitted, or None when
+            it met the criteria from the token.
     """
 
     db: SvDef
     vcf: SvEvent
-    score: float
+    distance: int
     pos_delta: int
     len_delta: int
     variant: str
+    form: SvForm | None = None
+
+    @property
+    def matched_by(self) -> str:
+        """Say how the row was matched, for the debug record.
+
+        Returns:
+            str: ``token``, or the forms file and line of the form it fitted.
+        """
+        if self.form is None:
+            return "token"
+        return f"form({FORMS_FILE}:{self.form.line})"
 
     def __repr__(self) -> str:
         return (
-            f"MatchResult(score={self.score}, pos_delta={self.pos_delta}, "
-            f"len_delta={self.len_delta}, db_id='{self.db.id}', "
-            f"db_raw='{self.db.raw}', vcf_variant='{self.vcf.variant}')"
+            f"MatchResult(distance={self.distance}, pos_delta={self.pos_delta}, "
+            f"len_delta={self.len_delta}, matched_by='{self.matched_by}', "
+            f"db_id='{self.db.id}', db_raw='{self.db.raw}', "
+            f"vcf_variant='{self.vcf.variant}')"
         )
+
+
+def _beyond_range(value: int, low: int, high: int) -> int:
+    """How far a figure lies outside a range, in bp; 0 inside it."""
+    if value < low:
+        return low - value
+    if value > high:
+        return value - high
+    return 0
 
 
 @dataclass(slots=True)
 class SvMatcher:
-    """Fuzzy matcher for DB SV definitions vs VCF events.
+    """Match structural rows to database definitions by fixed criteria.
 
-    Implements tolerant matching suitable for imprecise breakpoints, mixing
-    absolute and fractional length tolerances, with optional interval overlap
-    reinforcement.
+    A row is matched to a definition in one of two ways:
+
+      - from the token: the row is the definition's kind (``same_kind``) and
+        its start and length meet ``meets_matching_criteria`` against the
+        definition's own position and size;
+      - through a form: the row fits a recorded form of the definition
+        (``fits_form``).
+
+    Nothing else is read. No depth, support, quality or FILTER figure of a row
+    decides whether it is matched, and no allowance grows with the size of the
+    event or the confidence interval a row reports.
 
     Attributes:
-        pos_bonus_overlap (float): Score bonus subtracted when intervals overlap.
-        require_same_type (bool): If True, require compatible SV types.
+        forms (Mapping[tuple[str, str], tuple[SvForm, ...]]): The recorded
+            forms of the build in use, by chromosome and token, as
+            ``load_forms`` returns them. It has no default: a matcher built
+            without the forms would match fewer rows without a trace. Pass an
+            empty mapping to match from the tokens alone.
     """
 
-    pos_bonus_overlap: float = 0.5
-    require_same_type: bool = True
-
-    def compatible(self, db: SvDef, ev: SvEvent) -> bool:
-        """Check basic type compatibility between DB and VCF events.
-
-        Args:
-            db (SvDef): DB definition.
-            ev (SvEvent): VCF event.
-
-        Returns:
-            bool: True if types are considered compatible.
-        """
-        if not self.require_same_type:
-            return True
-        dt = db.svtype
-        et = ev.svtype
-        if dt == "INDEL":
-            return et in {"DEL", "INS", "INDEL"}
-        if et == "INDEL":
-            return dt in {"DEL", "INS", "INDEL"}
-        return dt == et
+    forms: Mapping[tuple[str, str], tuple[SvForm, ...]]
 
     def _length(self, ev: SvEvent) -> int:
         """Compute absolute length for a VCF event.
@@ -669,45 +687,80 @@ class SvMatcher:
         """
         return abs(ev.svlen or ev.size)
 
-    def _intervals_overlap(self, db: SvDef, ev: SvEvent) -> bool:
-        """Test reciprocal overlap between DB and VCF intervals.
+    def fit(self, db: SvDef, ev: SvEvent) -> MatchResult | None:
+        """Match one row to one definition, from the token or through a form.
 
-        Requires at least 10% overlap in both directions.
+        Where the row is matched both ways, or through several forms, the
+        closest is reported; at equal distance the token comes first, then
+        the forms in file order.
 
         Args:
-            db (SvDef): DB definition.
-            ev (SvEvent): VCF event.
+            db (SvDef): Database definition.
+            ev (SvEvent): Row of the file.
 
         Returns:
-            bool: True if intervals reciprocally overlap.
+            MatchResult | None: The match, or None if the row is not matched
+            to the definition.
         """
-        db_s, db_e = db.interval
-        ev_s, ev_e = ev.pos, ev.end
-        if ev_e < db_s or ev_s > db_e:
-            return False
-        inter = min(db_e, ev_e) - max(db_s, ev_s)
-        if inter <= 0:
-            return False
-        db_len = max(1, db_e - db_s)
-        ev_len = max(1, ev_e - ev_s)
-        return (inter / db_len) >= 0.1 and (inter / ev_len) >= 0.1
+        row_length = self._length(ev)
+        ways: list[tuple[int, int, SvForm | None]] = []
+
+        if same_kind(db.svtype, ev.svtype):
+            def_start, row_start = positions_to_compare(
+                db.svtype, db.pos, db.length, ev.svtype, ev.pos, ev.end
+            )
+            if meets_matching_criteria(def_start, db.length, row_start, row_length):
+                ways.append(
+                    (abs(row_start - def_start), abs(row_length - db.length), None)
+                )
+
+        for form in self.forms.get((db.chrom, db.raw), ()):
+            if fits_form(form, ev.svtype, ev.pos, ev.end, row_length):
+                ways.append(
+                    (
+                        _beyond_range(ev.pos, form.start_low, form.start_high),
+                        _beyond_range(row_length, form.length_low, form.length_high),
+                        form,
+                    )
+                )
+
+        if not ways:
+            return None
+        # min keeps the first of equal distances: the token, then file order.
+        pos_delta, len_delta, form = min(ways, key=lambda way: way[0] + way[1])
+        return MatchResult(
+            db=db,
+            vcf=ev,
+            distance=pos_delta + len_delta,
+            pos_delta=pos_delta,
+            len_delta=len_delta,
+            variant=ev.variant,
+            form=form,
+        )
 
     def match(
         self, db_defs: Iterable[SvDef], events: Iterable[SvEvent]
     ) -> list[MatchResult]:
-        """Match DB definitions to VCF events and return best hits per DB token.
+        """Match definitions to rows and return the closest row per definition.
 
         Args:
             db_defs (Iterable[SvDef]): Iterable of parsed DB definitions.
             events (Iterable[SvEvent]): Iterable of VCF SV events.
 
+        Where rows at the same distance state different evidence, a row
+        written exactly as the definition's token (same position, REF and ALT)
+        is taken: it is the definition's own row, already in the variant table
+        under that token. Any other such tie is refused.
+
         Returns:
-            list[MatchResult]: Best match per DB token, ordered by
-            (chrom, pos, score).
+            list[MatchResult]: The closest matched row per definition, ordered
+            by (chrom, pos, distance). A definition no row is matched to has
+            no entry.
 
         Raises:
-            BeyondLogicError: Equally ranked candidates have different event,
-                genotype, phase or FILTER evidence and cannot be selected safely.
+            BeyondLogicError: Equally close rows have different event,
+                genotype, phase or FILTER evidence, and none of them alone is
+                written exactly as the definition.
         """
         results: list[MatchResult] = []
         ev_by_chrom: dict[str, list[SvEvent]] = {}
@@ -716,38 +769,31 @@ class SvMatcher:
 
         for db in db_defs:
             for ev in ev_by_chrom.get(db.chrom, []):
-                if not self.compatible(db, ev):
-                    continue
-                s, pdelta, ld = self.score(db, ev)
-                if s != float("inf"):
-                    results.append(
-                        MatchResult(
-                            db=db,
-                            vcf=ev,
-                            score=s,
-                            pos_delta=pdelta,
-                            len_delta=ld,
-                            variant=ev.variant,
-                        )
-                    )
+                found = self.fit(db, ev)
+                if found is not None:
+                    results.append(found)
 
-        # Collect the final best rank before checking ambiguity: an eventual
-        # better event can supersede conflicting candidates encountered earlier.
+        # Collect the final best distance before checking ambiguity: an eventual
+        # closer row can supersede conflicting candidates encountered earlier.
         best: dict[tuple[str, str, str], list[MatchResult]] = {}
-        best_rank: dict[tuple[str, str, str], tuple[float, float]] = {}
         for r in results:
             key = (r.db.id, r.db.raw, r.db.chrom)
-            rank = (r.score, self._score_unclamped(r.db, r.vcf)[0])
-            if key not in best or rank < best_rank[key]:
+            if key not in best or r.distance < best[key][0].distance:
                 best[key] = [r]
-                best_rank[key] = rank
-            elif rank == best_rank[key]:
+            elif r.distance == best[key][0].distance:
                 best[key].append(r)
 
         selected = []
         for key, tied in sorted(best.items()):
             evidence = {self._evidence_key(match.vcf) for match in tied}
             if len(evidence) > 1:
+                # A row written exactly as the definition is the definition's
+                # own row: it is taken over another row at the same distance.
+                own_token = f"{key[2]}:{key[1]}"
+                own = [m for m in tied if m.vcf.variant == own_token]
+                if len({self._evidence_key(m.vcf) for m in own}) == 1:
+                    selected.append(own[0])
+                    continue
                 details = []
                 for chrom, pos, end, kind, length, token, alt, gt, ps, filters in sorted(evidence):
                     details.append(
@@ -763,7 +809,7 @@ class SvMatcher:
                 )
             selected.append(tied[0])
 
-        return sorted(selected, key=lambda r: (r.db.chrom, r.db.pos, r.score))
+        return sorted(selected, key=lambda r: (r.db.chrom, r.db.pos, r.distance))
 
     def _evidence_key(self, event: SvEvent) -> tuple:
         """Compare evidence used downstream without treating quality as a vote.
@@ -784,113 +830,6 @@ class SvMatcher:
             event.chrom, event.pos, event.end, event.svtype, self._length(event),
             event.variant, event.alt, gt, ps, filters,
         )
-
-    def _adaptive_pos_tol(self, db: SvDef, ev: SvEvent, overlap: bool) -> int:
-        """Compute a size-aware positional tolerance.
-
-        Uses the larger of:
-          * a small absolute floor (guards tiny SVs),
-          * a fraction of the SV length (looser for bigger SVs),
-          * any reported CI width (CIPOS/CIEND) if present.
-        Becomes more permissive when DB/VCF intervals already overlap.
-
-        Args:
-            db (SvDef): DB definition.
-            ev (SvEvent): VCF event.
-            overlap (bool): Whether DB and VCF intervals overlap.
-
-        Returns:
-            int: Allowed ±bp shift for breakpoint comparisons.
-        """
-        L = max(1, max(db.length, self._length(ev)))
-        ci_pos = abs(ev.cipos.left) + abs(ev.cipos.right)
-        ci_end = abs(ev.ciend.left) + abs(ev.ciend.right)
-        ci_span = max(ci_pos, ci_end)
-
-        POS_FLOOR = 200  # tiny SVs
-        POS_FRAC = 0.50  # no-overlap: 50% of size
-        POS_FRAC_OVERLAP = 0.75  # overlap: 75% of size
-        POS_CAP = 50_000
-
-        frac = POS_FRAC_OVERLAP if overlap else POS_FRAC
-        tol = max(POS_FLOOR, int(frac * L), ci_span)
-        return min(tol, POS_CAP)
-
-    def _adaptive_len_tol(self, db: SvDef, ev: SvEvent, overlap: bool) -> int:
-        """Compute a size-aware length tolerance (HARD gate).
-
-        Uses the larger of:
-          * a small absolute floor (for measurement noise),
-          * a fraction of the larger of DB/VCF lengths,
-          * (optionally) a slightly higher fraction if intervals overlap.
-
-        Args:
-            db (SvDef): DB definition.
-            ev (SvEvent): VCF event.
-            overlap (bool): Whether DB and VCF intervals overlap.
-
-        Returns:
-            int: Allowed absolute difference in length (bp).
-        """
-        Ldb = max(1, db.length)
-        Lev = max(1, self._length(ev))
-        L = max(Ldb, Lev)
-
-        LEN_FLOOR = 50  # tolerate small caller jitter
-        LEN_FRAC = 0.35  # no-overlap: 35% of size
-        LEN_FRAC_OVERLAP = 0.50  # overlap: 50% of size
-        LEN_CAP = 100_000  # safety cap
-
-        frac = LEN_FRAC_OVERLAP if overlap else LEN_FRAC
-        tol = max(LEN_FLOOR, int(frac * L))
-        return min(tol, LEN_CAP)
-
-    def score(self, db: SvDef, ev: SvEvent) -> tuple[float, int, int]:
-        """Return the nonnegative public score and position/length differences.
-
-        Args:
-            db: Database structural definition.
-            ev: Observed structural event.
-
-        Returns:
-            Score, position difference and length difference; infinity if rejected.
-        """
-        raw_score, pos_delta, len_delta = self._score_unclamped(db, ev)
-        return max(raw_score, 0.0), pos_delta, len_delta
-
-    def _score_unclamped(self, db: SvDef, ev: SvEvent) -> tuple[float, int, int]:
-        """Keep the full geometric score before clamping it for public reporting.
-
-        Position:
-            - Adaptive tolerance; if exceeded and there is no overlap → reject.
-        Length:
-            - Adaptive tolerance; if exceeded → reject (hard), even if overlapping.
-
-        Args:
-            db (SvDef): DB definition.
-            ev (SvEvent): VCF event.
-
-        Returns:
-            tuple[float, int, int]: (score, Δpos, Δlen). ``score`` is ``inf`` if rejected.
-        """
-        pos_delta = abs(ev.pos - db.pos)
-        ev_len = self._length(ev)
-        len_delta = abs(ev_len - db.length)
-
-        ov = self._intervals_overlap(db, ev)
-        pos_tol = self._adaptive_pos_tol(db, ev, overlap=ov)
-        len_tol = self._adaptive_len_tol(db, ev, overlap=ov)
-
-        if pos_delta > pos_tol and not ov:
-            return (float("inf"), pos_delta, len_delta)
-        if len_delta > len_tol:
-            return (float("inf"), pos_delta, len_delta)
-
-        s = (pos_delta / (pos_tol + 1)) + (len_delta / (len_tol + 1))
-        if ov:
-            s -= self.pos_bonus_overlap
-
-        return (s, pos_delta, len_delta)
 
 
 def _ci_lookup(names: list[str]) -> dict[str, str]:
@@ -1340,54 +1279,31 @@ class SvReader:
                     yield event
 
 
-def select_best_per_vcf(
-    matches: Iterable[MatchResult], tie_tol: float = 1e-6, delta_weight: float = 0.5
-) -> list[MatchResult]:
-    """Select the best match per VCF event, breaking ties by combined Δpos and Δlen.
+def select_best_per_vcf(matches: Iterable[MatchResult]) -> list[MatchResult]:
+    """Give each row to the closest of the definitions it was matched to.
+
+    A row matched to several definitions is kept for one: the definition at
+    the smallest distance (start difference plus length difference, in bp).
+    Definitions at the same distance are taken in order of allele name, then
+    token, so the choice never depends on input order.
 
     Args:
-        matches (Iterable[MatchResult]): All DB↔VCF matches.
-        tie_tol (float): Scores within this of the minimum are considered ties.
-        delta_weight (float): Weight for pos_delta vs len_delta (0.5 = equal weight).
-            Higher values (e.g., 0.7) favor positional accuracy over length accuracy.
+        matches (Iterable[MatchResult]): Matches as ``SvMatcher.match``
+            returns them.
 
     Returns:
-        list[MatchResult]: Filtered matches; ≤1 per VCF event unless perfect tie.
+        list[MatchResult]: One match per row, ordered by the row's position.
     """
     by_vcf: dict[tuple[str, int, int, str], list[MatchResult]] = defaultdict(list)
     for m in matches:
         key = (m.vcf.chrom, m.vcf.pos, m.vcf.end, m.vcf.svtype)
         by_vcf[key].append(m)
 
-    filtered: list[MatchResult] = []
-    for group in by_vcf.values():
-        group.sort(key=lambda r: r.score)
-        best_score = group[0].score
-        tied = [g for g in group if abs(g.score - best_score) <= tie_tol]
-
-        if len(tied) > 1:
-            # Normalize deltas within this group for fair comparison
-            max_pos = max(t.pos_delta for t in tied)
-            max_len = max(t.len_delta for t in tied)
-
-            max_pos = max(max_pos, 1)
-            max_len = max(max_len, 1)
-
-            def combined_delta(r: MatchResult) -> float:
-                norm_pos = r.pos_delta / max_pos
-                norm_len = r.len_delta / max_len
-                return delta_weight * norm_pos + (1 - delta_weight) * norm_len
-
-            tied.sort(key=combined_delta)
-            best_combined = combined_delta(tied[0])
-            tied = [t for t in tied if abs(combined_delta(t) - best_combined) < 1e-9]
-
-        # If still tied, break by DB id for deterministic results
-        if len(tied) > 1:
-            tied.sort(key=lambda r: r.db.id)
-            tied = [tied[0]]
-
-        filtered.extend(tied)
-
-    filtered.sort(key=lambda r: (r.vcf.chrom, r.vcf.pos, r.vcf.end, r.score, r.db.id))
+    filtered = [
+        min(group, key=lambda r: (r.distance, r.db.id, r.db.raw))
+        for group in by_vcf.values()
+    ]
+    filtered.sort(
+        key=lambda r: (r.vcf.chrom, r.vcf.pos, r.vcf.end, r.distance, r.db.id)
+    )
     return filtered

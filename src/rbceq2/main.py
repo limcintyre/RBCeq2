@@ -58,6 +58,7 @@ from rbceq2.IO.vcf import (
 from rbceq2.core_logic.large_variants import (
     SvReader,
     load_db_defs,
+    load_forms,
     SvMatcher,
     select_best_per_vcf,
 )
@@ -162,7 +163,10 @@ def parse_args(args: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--min_size",
         type=int,
-        help=("Minimum size indel/SV to apply fuzzy matching to"),
+        help=(
+            "Smallest indel or structural row, in bp, read for matching by "
+            "position and length; default 10."
+        ),
         default=10,
     )
     parser.add_argument(
@@ -213,6 +217,12 @@ def main():
     logger.info("Consistency checks passed. Initializing Db object...")
     db = Db(ref=args.reference_genome, df=db_df)
     logger.info("Db object initialized.")
+
+    # A forms file that cannot be read exactly stops the run here, before any
+    # sample, and not once per sample.
+    load_forms(
+        load_db_defs(db.df, svtoken_col=args.reference_genome), args.reference_genome
+    )
 
     # Only a cohort read in main can be scanned here; the per file path scans its own
     # file inside find_hits, where it is already reading it.
@@ -525,9 +535,9 @@ def find_hits(
     events = list(reader.events())
 
     db_defs = load_db_defs(db.df, svtoken_col=args.reference_genome)
-    matcher = SvMatcher()
+    matcher = SvMatcher(forms=load_forms(db_defs, args.reference_genome))
     matches = matcher.match(db_defs, events)
-    best = select_best_per_vcf(matches, tie_tol=1e-9)
+    best = select_best_per_vcf(matches)
     var_map = {}
     selected_sv_filters: dict[str, str] = {}
 
@@ -547,7 +557,8 @@ def find_hits(
                 f"Selected SV evidence: sample={vcf.sample} database={db_token} "
                 f"source={match.variant} POS={match.vcf.pos} END={match.vcf.end} "
                 f"SVLEN={match.vcf.svlen} GT={metrics.get('GT', '.')} "
-                f"PS={metrics['PS']} FILTER={match.vcf.filter_value}"
+                f"PS={metrics['PS']} FILTER={match.vcf.filter_value} "
+                f"matched_by={match.matched_by}"
             )
 
     no_data_loci = dp.explicit_no_data_loci(vcf)

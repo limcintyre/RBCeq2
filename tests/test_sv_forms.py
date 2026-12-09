@@ -5,7 +5,8 @@ do not meet the criteria from the definition's own token. The first half tests
 rows of named samples against the forms in the file shipped beside the
 database. The second half tests what the loader refuses, on made-up files.
 
-Nothing here goes through the matcher: the forms are not used by it yet.
+Nothing here goes through the matcher. Rows of named samples through the
+matcher, forms included, are in test_sv_matcher_worked_examples.py.
 
 Inputs are named by kind: long reads on aligner A, long reads on aligner B
 (linear), short reads.

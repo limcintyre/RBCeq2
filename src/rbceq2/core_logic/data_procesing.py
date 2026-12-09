@@ -3055,11 +3055,11 @@ def only_keep_alleles_if_best_big_del(
         variant information for best matches.
 
     Note:
-        Uses a very tight tolerance (1e-9) for selecting best matches to ensure
-        only the highest quality variant calls are considered.
+        Each row is kept for the closest of the definitions it was matched to,
+        as select_best_per_vcf chooses it.
     """
 
-    best = select_best_per_vcf(matches, tie_tol=1e-9)
+    best = select_best_per_vcf(matches)
     best_var_map = {}
     for match in best:
         best_var_map[f"{match.vcf.chrom}:{match.db.raw}"] = match.variant

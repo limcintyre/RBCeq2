@@ -1,4 +1,4 @@
-"""Regression coverage for selecting evidence among equally ranked SV events."""
+"""Regression coverage for selecting evidence among equally close SV rows."""
 
 from dataclasses import replace
 from itertools import permutations
@@ -11,11 +11,11 @@ from rbceq2.core_logic.utils import BeyondLogicError
 
 
 class TestSvMatchAmbiguity(unittest.TestCase):
-    """Keep geometric selection independent of input order and sample metrics."""
+    """Keep the selected row independent of input order and sample metrics."""
 
     def setUp(self):
         self.db = SvDef("6", 100000, "DEL", 1000, "100000_del_1kb", id="I*test")
-        self.matcher = SvMatcher()
+        self.matcher = SvMatcher(forms={})
         self.event = SvEvent(
             chrom="6", pos=100000, end=101000, svtype="DEL", svlen=-1000,
             alt="<DEL>", id="call1", qual="40", variant="6:100000_A_<DEL>",
@@ -102,8 +102,8 @@ class TestSvMatchAmbiguity(unittest.TestCase):
         left = replace(self.event, pos=99990, end=100990, variant="left")
         right = replace(self.event, pos=100010, end=101010, variant="right")
         self.assertEqual(
-            self.matcher._score_unclamped(self.db, left),
-            self.matcher._score_unclamped(self.db, right),
+            self.matcher.fit(self.db, left).distance,
+            self.matcher.fit(self.db, right).distance,
         )
         self.assert_refused_in_both_orders(left, right)
 
@@ -116,17 +116,29 @@ class TestSvMatchAmbiguity(unittest.TestCase):
                 self.assertEqual(len(result), 1)
                 self.assertIs(result[0].vcf, self.event)
 
-    def test_public_zero_score_does_not_erase_geometric_winner(self):
+    def test_exact_row_is_selected_over_a_row_ten_bases_away(self):
         worse = replace(
             self.event, pos=100010, end=101010, variant="worse",
             sample_value="1/1:.:12:30",
         )
-        self.assertEqual(self.matcher.score(self.db, self.event)[0], 0)
-        self.assertEqual(self.matcher.score(self.db, worse)[0], 0)
+        self.assertEqual(self.matcher.fit(self.db, self.event).distance, 0)
+        self.assertEqual(self.matcher.fit(self.db, worse).distance, 10)
         for events in ((worse, self.event), (self.event, worse)):
             result = self.matcher.match([self.db], events)
             self.assertEqual(len(result), 1)
             self.assertIs(result[0].vcf, self.event)
+
+    def test_equal_distance_from_start_or_from_length_is_still_a_tie(self):
+        # 10 bp from the start on one row, 10 bp of length on the other. Start
+        # is not preferred over length, so neither row can be selected.
+        moved = replace(self.event, pos=100010, end=101010, variant="moved")
+        longer = replace(
+            self.event, end=101010, svlen=-1010, variant="longer",
+            sample_value="1/1:.:12:30",
+        )
+        self.assertEqual(self.matcher.fit(self.db, moved).distance, 10)
+        self.assertEqual(self.matcher.fit(self.db, longer).distance, 10)
+        self.assert_refused_in_both_orders(moved, longer)
 
 
 class TestSvReaderFilterEvidence(unittest.TestCase):

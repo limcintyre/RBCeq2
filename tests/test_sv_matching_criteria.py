@@ -20,9 +20,6 @@ from typing import NamedTuple
 
 from rbceq2.core_logic.large_variants import (
     EXACT_BELOW_BP,
-    SvDef,
-    SvEvent,
-    SvMatcher,
     meets_matching_criteria,
     parse_db_token,
     positions_to_compare,
@@ -377,26 +374,21 @@ class TestSameKind(unittest.TestCase):
         """Short reads: the row typed CNV, 1:25,271,073-25,331,683, RHD*01N.01."""
         self.assertFalse(same_kind(kind_of("1", RHD_01N_01), "CNV"))
 
-    def test_only_dup_with_ins_differs_from_the_matchers_present_type_test(self):
-        """Every other pair of types is judged as SvMatcher.compatible judges it."""
+    def test_every_pair_of_types(self):
+        """The whole table: equal types, DUP with INS, INDEL with DEL or INS."""
         types = ("DEL", "INS", "DUP", "INV", "CNV", "BND", "INDEL")
-        matcher = SvMatcher()
+        one_kind = {(kind, kind) for kind in types} | {
+            ("DUP", "INS"), ("INS", "DUP"),
+            ("INDEL", "DEL"), ("DEL", "INDEL"),
+            ("INDEL", "INS"), ("INS", "INDEL"),
+        }
         for def_type in types:
             for row_type in types:
-                definition = SvDef("1", 100, def_type, 50, "raw")
-                row = SvEvent(
-                    chrom="1", pos=100, end=150, svtype=row_type, svlen=50,
-                    alt=".", id=".", qual=".", variant="raw", info={},
-                )
                 with self.subTest(definition=def_type, row=row_type):
-                    if {def_type, row_type} == {"DUP", "INS"}:
-                        self.assertFalse(matcher.compatible(definition, row))
-                        self.assertTrue(same_kind(def_type, row_type))
-                    else:
-                        self.assertEqual(
-                            same_kind(def_type, row_type),
-                            matcher.compatible(definition, row),
-                        )
+                    self.assertEqual(
+                        same_kind(def_type, row_type),
+                        (def_type, row_type) in one_kind,
+                    )
 
 
 class TestPositionsToCompare(unittest.TestCase):

@@ -49,7 +49,7 @@ Use `rbceq2 --help` for all current options. Useful switches include:
 | `--validate` | Run additional VCF format checks. Basic input checks always run. |
 | `--PDFs` | Generate per-sample PDF reports. |
 | `--unused_variants` | Also write `result_unused_variants.tsv`, described under Outputs. Off by default. |
-| `--min_size` | Minimum indel/SV size for fuzzy structural matching; default 10. |
+| `--min_size` | Smallest indel or structural row, in bp, read for matching by position and length; default 10. |
 | `--processes` | Worker processes; default 1. Large input loading also uses memory. |
 
 ## Input contract
@@ -100,8 +100,14 @@ with every caller.
 
 ### Structural-variant selection
 
-Structural variants are fuzzy matched against allele definitions for the selected
-`--reference_genome`.
+Structural rows are matched to allele definitions for the selected
+`--reference_genome` by kind, position and length. A duplication and an insertion
+are one kind. A definition under 30 bp is matched only by a row at the same position
+and of the same length. A larger definition is matched by a row whose start is within
+twice the definition's size, and never more than 300 bp, and whose length is within
+0.2 x its size; or by a row written in a recorded form of that definition
+(`resources/sv_forms.tsv`). A row matched to several definitions is kept for the
+closest.
 
 ### FILTER and missing data
 
