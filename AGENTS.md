@@ -109,8 +109,7 @@ filters only when strictly needed for sound code or logic.
 Keep chromosome copies, locus copies, and token copies distinct. Preserve the
 meaning of `-`, `Novel_gene_deletion`, and `Undetermined`. Do not change the reference
 exemption in `pair_can_exist`; read its detailed rationale before related work.
-RH handling remains long-read only. QC metrics, novel variant reporting, hybrid
-alleles, and Chido/Rodger are deliberately outside scope.
+RH handling remains long-read only. QC metrics, novel variant reporting.
 
 ## Read references only when relevant
 
