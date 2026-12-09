@@ -124,6 +124,63 @@ def parse_db_token(chrom: str, token: str, db_id: str = "-") -> SvDef | None:
     return None
 
 
+# The matching criteria for one row against one definition. Every figure is
+# taken from the definition's own size, never from the row's.
+EXACT_BELOW_BP = 30  # a definition shorter than this is matched exactly
+START_SIZE_FACTOR = 2  # start within this many times the definition's size
+START_LIMIT_BP = 300  # and never further than this, at any size
+LENGTH_SIZE_DIVISOR = 5  # length within one fifth (0.2 x) of the size
+
+
+def meets_matching_criteria(
+    def_start: int, def_length: int, row_start: int, row_length: int
+) -> bool:
+    """Decide whether a row's start and length fit a definition's.
+
+    A fixed test, not a score. A definition under 30 bp is fitted only by a
+    row at the same position and of the same length. A definition of 30 bp or
+    more, at every size, is fitted by a row whose start is within twice the
+    definition's size, and never more than 300 bp, and whose length is within
+    0.2 x the definition's size. Positions are compared as written. Both
+    limits are inclusive, and the length limit is tested in whole numbers so
+    that no rounding takes part.
+
+    The test says nothing about the kind of event; whether the row and the
+    definition are the same kind is decided separately. It reads nothing but
+    the four numbers: no depth, support or quality figure of the row.
+
+    Args:
+        def_start (int): Position of the definition, as the database writes it.
+        def_length (int): Absolute length of the definition in bp.
+        row_start (int): Position of the row, as the file writes it.
+        row_length (int): Absolute length of the row in bp.
+
+    Returns:
+        bool: True if the row meets the criteria for this definition.
+
+    Example:
+        A 24 bp definition and a 26 bp row 20 bp after it; then a 224 kb
+        definition with a row 75 bp longer at its position, and with a row
+        26,387 bp before it.
+
+        >>> meets_matching_criteria(45730325, 24, 45730345, 26)
+        False
+        >>> meets_matching_criteria(143858891, 224000, 143858891, 224075)
+        True
+        >>> meets_matching_criteria(143858891, 224000, 143832504, 200240)
+        False
+    """
+    start_difference = abs(row_start - def_start)
+    length_difference = abs(row_length - def_length)
+    if def_length < EXACT_BELOW_BP:
+        return start_difference == 0 and length_difference == 0
+    start_allowed = min(START_SIZE_FACTOR * def_length, START_LIMIT_BP)
+    return (
+        start_difference <= start_allowed
+        and LENGTH_SIZE_DIVISOR * length_difference <= def_length
+    )
+
+
 @dataclass(slots=True)
 class MatchResult:
     """A single best match between a DB definition and a VCF event.
