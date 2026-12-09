@@ -5,11 +5,11 @@ with the verdict the criteria give. The definition is read from its token by
 ``parse_db_token`` so that its position and size are the ones the code uses.
 A failure names the sample, the row and the definition.
 
-The criteria are tested alone here: start and length only. Whether a row and a
-definition are the same kind, and rows matched through a recorded form of a
-definition, are outside these tests. Where a carrier is "not met by the
-criteria alone", that is the verdict of the start and length test and nothing
-more.
+Three things are tested, each alone: the start and length criteria, whether a
+row and a definition are the same kind, and which two positions are compared.
+Rows matched through a recorded form of a definition are outside these tests.
+Where a carrier is "not met by the criteria alone", that is the verdict of the
+start and length test and nothing more.
 
 Inputs are named by kind: long reads on aligner A, long reads on aligner B
 (linear), short reads.
@@ -20,8 +20,13 @@ from typing import NamedTuple
 
 from rbceq2.core_logic.large_variants import (
     EXACT_BELOW_BP,
+    SvDef,
+    SvEvent,
+    SvMatcher,
     meets_matching_criteria,
     parse_db_token,
+    positions_to_compare,
+    same_kind,
     sequence_indel_event,
 )
 
@@ -322,6 +327,183 @@ class TestEdgesOfTheCriteria(unittest.TestCase):
         self.assertFalse(meets_matching_criteria(self.START, 29, self.START, 31))
         # A 31 bp definition and a 29 bp row: the allowance applies.
         self.assertTrue(meets_matching_criteria(self.START, 31, self.START, 29))
+
+
+RHD_01W_150 = "25284749_INS_12032"
+GYPA_01N = "144001224_del_119kb"
+GYPB_01N = "143880457_del_121kb"
+
+
+def kind_of(chrom: str, token: str) -> str:
+    """Type of a definition, as read from its database token."""
+    definition = parse_db_token(chrom, token)
+    assert definition is not None
+    return definition.svtype
+
+
+class TestSameKind(unittest.TestCase):
+    """A duplication and an insertion are one kind; a row is what it is typed."""
+
+    def test_na20867_dup_row_is_the_kind_of_an_insertion_definition(self):
+        """Short reads: DUP row 1:25,284,749-25,296,781 against RHD*01W.150."""
+        self.assertEqual(kind_of("1", RHD_01W_150), "INS")
+        self.assertTrue(same_kind(kind_of("1", RHD_01W_150), "DUP"))
+
+    def test_insertion_row_is_the_kind_of_a_dup_definition(self):
+        """The other direction: an insertion row against GYP*401.02."""
+        self.assertEqual(kind_of("4", GYP_401_02), "DUP")
+        self.assertTrue(same_kind(kind_of("4", GYP_401_02), "INS"))
+
+    def test_equal_types_are_one_kind(self):
+        # HG00692's DUP row against GYP*401.02; HG01948's DEL row against
+        # GYPB*05N.05; NA20867's aligner B insertion row against RHD*01W.150.
+        self.assertTrue(same_kind(kind_of("4", GYP_401_02), "DUP"))
+        self.assertTrue(same_kind(kind_of("4", GYPB_05N_05), "DEL"))
+        self.assertTrue(same_kind(kind_of("1", RHD_01W_150), "INS"))
+
+    def test_hg00692_dup_row_is_not_the_kind_of_a_deletion_definition(self):
+        """DUP row 4:143,999,961-144,119,263 against GYPA*01N, a deletion.
+
+        The row is 302 bp from the deletion's length; its type keeps it apart.
+        """
+        self.assertFalse(same_kind(kind_of("4", GYPA_01N), "DUP"))
+        self.assertFalse(same_kind(kind_of("4", GYPA_01N), "INS"))
+
+    def test_hg00148_breakend_pair_is_not_the_kind_of_a_deletion_definition(self):
+        """A breakend pair in the deletion direction against GYPB*01N."""
+        self.assertFalse(same_kind(kind_of("4", GYPB_01N), "BND"))
+
+    def test_hg00129_copy_number_row_is_not_the_kind_of_a_deletion_definition(self):
+        """Short reads: the row typed CNV, 1:25,271,073-25,331,683, RHD*01N.01."""
+        self.assertFalse(same_kind(kind_of("1", RHD_01N_01), "CNV"))
+
+    def test_only_dup_with_ins_differs_from_the_matchers_present_type_test(self):
+        """Every other pair of types is judged as SvMatcher.compatible judges it."""
+        types = ("DEL", "INS", "DUP", "INV", "CNV", "BND", "INDEL")
+        matcher = SvMatcher()
+        for def_type in types:
+            for row_type in types:
+                definition = SvDef("1", 100, def_type, 50, "raw")
+                row = SvEvent(
+                    chrom="1", pos=100, end=150, svtype=row_type, svlen=50,
+                    alt=".", id=".", qual=".", variant="raw", info={},
+                )
+                with self.subTest(definition=def_type, row=row_type):
+                    if {def_type, row_type} == {"DUP", "INS"}:
+                        self.assertFalse(matcher.compatible(definition, row))
+                        self.assertTrue(same_kind(def_type, row_type))
+                    else:
+                        self.assertEqual(
+                            same_kind(def_type, row_type),
+                            matcher.compatible(definition, row),
+                        )
+
+
+class TestPositionsToCompare(unittest.TestCase):
+    """Start to start, except a duplication met by an insertion."""
+
+    def fits(self, chrom, token, row_type, row_start, row_end, row_length):
+        definition = parse_db_token(chrom, token)
+        def_position, row_position = positions_to_compare(
+            definition.svtype,
+            definition.pos,
+            definition.length,
+            row_type,
+            row_start,
+            row_end,
+        )
+        return (
+            same_kind(definition.svtype, row_type)
+            and meets_matching_criteria(
+                def_position, definition.length, row_position, row_length
+            ),
+            (def_position, row_position),
+        )
+
+    def test_na20867_dup_row_meets_rhd_01w_150_at_its_start(self):
+        """Short reads: DUP row 1:25,284,749-25,296,781, 12,032 bp."""
+        fits, compared = self.fits(
+            "1", RHD_01W_150, "DUP", 25284749, 25296781, 12032
+        )
+        self.assertEqual(compared, (25284749, 25284749))
+        self.assertTrue(fits)
+
+    def test_dup_row_is_taken_at_its_end_when_that_is_nearer(self):
+        """Made-up row: the same length, ending where RHD*01W.150 is written."""
+        fits, compared = self.fits(
+            "1", RHD_01W_150, "DUP", 25272717, 25284749, 12032
+        )
+        self.assertEqual(compared, (25284749, 25284749))
+        self.assertTrue(fits)
+
+    def test_dup_row_with_neither_end_near_does_not_meet_the_definition(self):
+        """Made-up row: the same length, 6,000 bp along from RHD*01W.150."""
+        fits, compared = self.fits(
+            "1", RHD_01W_150, "DUP", 25290749, 25302781, 12032
+        )
+        self.assertEqual(compared, (25284749, 25290749))
+        self.assertFalse(fits)
+
+    def test_na20867_insertion_row_is_compared_with_an_insertion_as_written(self):
+        """Aligner B: insertion row 1:25,296,760, 11,930 bp, RHD*01W.150.
+
+        Insertion against insertion is start to start, so a row written at the
+        far end of the duplicated stretch, 12,011 bp along, does not fit.
+        """
+        fits, compared = self.fits(
+            "1", RHD_01W_150, "INS", 25296760, 25296760, 11930
+        )
+        self.assertEqual(compared, (25284749, 25296760))
+        self.assertFalse(fits)
+
+    def test_insertion_row_meets_either_end_of_a_dup_definition(self):
+        """Made-up insertion rows of 119,264 bp against GYP*401.02.
+
+        The definition covers 4:143,999,961 to 144,118,961.
+        """
+        at_start, compared = self.fits(
+            "4", GYP_401_02, "INS", 143999990, 143999990, 119264
+        )
+        self.assertEqual(compared, (143999961, 143999990))
+        self.assertTrue(at_start)
+        at_end, compared = self.fits(
+            "4", GYP_401_02, "INS", 144119011, 144119011, 119264
+        )
+        self.assertEqual(compared, (144118961, 144119011))
+        self.assertTrue(at_end)
+        in_the_middle, compared = self.fits(
+            "4", GYP_401_02, "INS", 144059461, 144059461, 119264
+        )
+        self.assertEqual(compared, (143999961, 144059461))
+        self.assertFalse(in_the_middle)
+
+    def test_hg00692_dup_row_is_compared_with_a_dup_definition_at_its_start(self):
+        """Aligner A: DUP row 4:143,999,961-144,119,263 against GYP*401.02."""
+        fits, compared = self.fits(
+            "4", GYP_401_02, "DUP", 143999961, 144119263, 119302
+        )
+        self.assertEqual(compared, (143999961, 143999961))
+        self.assertTrue(fits)
+
+    def test_hg02554_dup_row_is_compared_with_a_dup_definition_at_its_start(self):
+        """Aligner A: DUP row 4:143,998,734-144,118,050 against GYP*401.02.
+
+        Its end is 911 bp from the definition's end; DUP against DUP is start
+        to start, 1,227 bp apart, so the row does not fit.
+        """
+        fits, compared = self.fits(
+            "4", GYP_401_02, "DUP", 143998734, 144118050, 119316
+        )
+        self.assertEqual(compared, (143999961, 143998734))
+        self.assertFalse(fits)
+
+    def test_deletion_row_is_compared_with_a_deletion_at_its_start(self):
+        """Aligner A: HG01948's DEL row against GYPB*05N.05."""
+        fits, compared = self.fits(
+            "4", GYPB_05N_05, "DEL", 143858891, 144082966, 224075
+        )
+        self.assertEqual(compared, (143858891, 143858891))
+        self.assertTrue(fits)
 
 
 if __name__ == "__main__":

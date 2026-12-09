@@ -181,6 +181,99 @@ def meets_matching_criteria(
     )
 
 
+# A duplication and an insertion are one kind of event, at every size and
+# whichever of the two the definition or the row is written as.
+_DUP_AND_INS = frozenset({"DUP", "INS"})
+# A row or definition typed INDEL states sequence of equal length on both
+# sides, and may be either a deletion or an insertion.
+_INDEL_MEETS = frozenset({"DEL", "INS", "INDEL"})
+
+
+def same_kind(def_type: str, row_type: str) -> bool:
+    """Decide whether a row is the kind of event a definition describes.
+
+    A row is the kind its file says it is. Equal types are one kind, and so
+    are a duplication and an insertion. A type of INDEL meets a deletion, an
+    insertion or another INDEL. Nothing else is the same kind: a breakend row
+    or a copy-number row is not a deletion, whatever it spans.
+
+    Types are compared as written, in upper case as the reader supplies them.
+
+    Args:
+        def_type (str): Type of the definition (DEL, INS, DUP, ...).
+        row_type (str): Type of the row (DEL, INS, DUP, BND, CNV, ...).
+
+    Returns:
+        bool: True if the row may be compared with the definition at all.
+
+    Example:
+        >>> same_kind("INS", "DUP"), same_kind("DUP", "INS")
+        (True, True)
+        >>> same_kind("DEL", "BND"), same_kind("DEL", "DUP")
+        (False, False)
+    """
+    if def_type == row_type:
+        return True
+    if def_type in _DUP_AND_INS and row_type in _DUP_AND_INS:
+        return True
+    if "INDEL" in (def_type, row_type):
+        return def_type in _INDEL_MEETS and row_type in _INDEL_MEETS
+    return False
+
+
+def positions_to_compare(
+    def_type: str,
+    def_start: int,
+    def_length: int,
+    row_type: str,
+    row_start: int,
+    row_end: int,
+) -> tuple[int, int]:
+    """Choose the definition position and the row position to compare.
+
+    Positions are compared as written, with one exception for a duplication
+    met by an insertion. A duplication covers an interval and the copy may be
+    written as an insertion at either end of it, so:
+
+      - a DUP row against an insertion definition is taken at whichever end of
+        the row's interval is nearer the definition;
+      - an insertion row against a DUP definition is compared with whichever
+        end of the definition's interval is nearer the row.
+
+    Every other pairing, DUP with DUP and insertion with insertion included,
+    is compared start to start.
+
+    Args:
+        def_type (str): Type of the definition.
+        def_start (int): Position of the definition, as the database writes it.
+        def_length (int): Absolute length of the definition in bp.
+        row_type (str): Type of the row.
+        row_start (int): Position of the row, as the file writes it.
+        row_end (int): End of the row, as the file writes it.
+
+    Returns:
+        tuple[int, int]: The definition position and the row position to pass
+        to :func:`meets_matching_criteria` as the two starts.
+
+    Example:
+        A DUP row whose interval ends where an insertion is defined; then an
+        insertion row at the far end of a 119 kb DUP definition.
+
+        >>> positions_to_compare("INS", 5000, 400, "DUP", 4600, 5000)
+        (5000, 5000)
+        >>> positions_to_compare("DUP", 143999961, 119000, "INS", 144118961, 144118961)
+        (144118961, 144118961)
+    """
+    if def_type == "INS" and row_type == "DUP":
+        nearer = min((row_start, row_end), key=lambda p: (abs(p - def_start), p))
+        return def_start, nearer
+    if def_type == "DUP" and row_type == "INS":
+        ends = (def_start, def_start + def_length)
+        nearer = min(ends, key=lambda p: (abs(p - row_start), p))
+        return nearer, row_start
+    return def_start, row_start
+
+
 @dataclass(slots=True)
 class MatchResult:
     """A single best match between a DB definition and a VCF event.
