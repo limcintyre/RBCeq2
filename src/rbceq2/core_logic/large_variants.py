@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 
+import importlib.resources
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Iterator, Protocol, runtime_checkable
@@ -272,6 +273,326 @@ def positions_to_compare(
         nearer = min(ends, key=lambda p: (abs(p - row_start), p))
         return nearer, row_start
     return def_start, row_start
+
+
+# A recorded form of a definition: the rows that ruled carriers of it have, kept
+# for a definition whose carriers do not meet the criteria from its own token.
+# Forms live in a file beside the database, one line per form.
+FORMS_FILE = "sv_forms.tsv"
+FORM_MARGIN_BP = 300  # each range of a form is widened by this at both ends
+FORM_BUILDS = ("GRCh37", "GRCh38")
+FORM_ROW_KINDS = ("DEL", "DUP", "INS")
+FORM_COLUMNS = (
+    "build",
+    "chrom",
+    "token",
+    "row_kind",
+    "start_low",
+    "start_high",
+    "end_low",
+    "end_high",
+    "length_low",
+    "length_high",
+    "carriers",
+    "examples",
+    "input",
+    "ruled",
+    "note",
+)
+_FORM_RANGES = ("start", "end", "length")
+_FORM_NEVER_EMPTY = ("chrom", "token", "examples", "input", "ruled")
+
+
+class SvFormsFileError(ValueError):
+    """The forms file cannot be read exactly as it is written."""
+
+
+@dataclass(slots=True, frozen=True)
+class SvForm:
+    """One recorded form of one database token in one genome build.
+
+    The six range figures are the lowest and highest seen in the rows of ruled
+    carriers. The rest says where the form comes from and is never tested.
+
+    Attributes:
+        build (str): Genome build the positions are in.
+        chrom (str): Chromosome name (no ``chr`` prefix).
+        token (str): Database token the form belongs to, as the database
+            writes it for that build.
+        row_kind (str): Type of the rows observed (DEL, DUP or INS).
+        start_low (int): Lowest row start among the carriers.
+        start_high (int): Highest row start among the carriers.
+        end_low (int): Lowest row end among the carriers.
+        end_high (int): Highest row end among the carriers.
+        length_low (int): Shortest row among the carriers, in bp.
+        length_high (int): Longest row among the carriers, in bp.
+        carriers (int): Number of ruled carrier rows the ranges come from.
+        examples (str): Carrier samples whose rows can be looked at.
+        input_kind (str): Kind of input the rows came from (column ``input``).
+        ruled (str): When, and by whom, the carriers were ruled.
+        note (str): Why the form differs from the token. May be empty.
+        line (int): Line of the forms file the form was read from.
+    """
+
+    build: str
+    chrom: str
+    token: str
+    row_kind: str
+    start_low: int
+    start_high: int
+    end_low: int
+    end_high: int
+    length_low: int
+    length_high: int
+    carriers: int
+    examples: str
+    input_kind: str
+    ruled: str
+    note: str
+    line: int
+
+
+def fits_form(
+    form: SvForm, row_type: str, row_start: int, row_end: int, row_length: int
+) -> bool:
+    """Decide whether a row is written in a recorded form of a definition.
+
+    The row fits when it is the form's kind and its start, its end and its
+    length are each inside the form's range, widened by ``FORM_MARGIN_BP`` at
+    both ends. The limits are inclusive. All three are tested: where a row's
+    position slides, its start and end alone allow a far wider span of
+    lengths than any carrier has.
+
+    Build and chromosome are not tested here. The caller looks forms up by
+    chromosome and token, in the table that ``load_forms`` returns for the
+    build in use. The kind of input a form was recorded from is not tested
+    anywhere: forms of one definition are alternatives.
+
+    Args:
+        form (SvForm): The recorded form.
+        row_type (str): Type of the row (DEL, DUP, INS, ...).
+        row_start (int): Position of the row, as written.
+        row_end (int): End of the row, as written.
+        row_length (int): Absolute length of the row in bp.
+
+    Returns:
+        bool: True if the row fits the form.
+
+    Example:
+        A form recorded from 70.3 kb deletion rows whose start slides over
+        3.6 kb. A carrier's row fits; a row with a fitting start and end and
+        a length no carrier has does not.
+
+        >>> form = SvForm(
+        ...     build="GRCh38", chrom="1", token="25272547_DEL_59419",
+        ...     row_kind="DEL", start_low=25264201, start_high=25267784,
+        ...     end_low=25334526, end_high=25338112, length_low=70314,
+        ...     length_high=70476, carriers=315, examples="HG00129",
+        ...     input_kind="long reads", ruled="2026-12-02", note="", line=2,
+        ... )
+        >>> fits_form(form, "DEL", 25265487, 25335808, 70321)
+        True
+        >>> fits_form(form, "DEL", 25264201, 25338112, 73911)
+        False
+        >>> fits_form(form, "DUP", 25265487, 25335808, 70321)
+        False
+    """
+    if row_type != form.row_kind:
+        return False
+    return (
+        _inside_widened(row_start, form.start_low, form.start_high)
+        and _inside_widened(row_end, form.end_low, form.end_high)
+        and _inside_widened(row_length, form.length_low, form.length_high)
+    )
+
+
+def _inside_widened(value: int, low: int, high: int) -> bool:
+    """True if a figure is inside a form's range widened by the margin."""
+    return low - FORM_MARGIN_BP <= value <= high + FORM_MARGIN_BP
+
+
+def load_forms_text() -> str:
+    """Read the forms file from the package resources.
+
+    Returns:
+        str: The contents of the file.
+
+    Raises:
+        Exception: If the file cannot be read. A missing forms file is a
+            broken install; an empty default would silently change which
+            rows are matched.
+    """
+    resource_path = importlib.resources.files("rbceq2").joinpath(
+        "resources", FORMS_FILE
+    )
+    return resource_path.read_text(encoding="utf-8")
+
+
+def _whole_number(cell: str, column: str, where: str) -> int:
+    """Read one cell as a whole number of one or more.
+
+    Args:
+        cell (str): The cell as written.
+        column (str): Its column, for the message.
+        where (str): File and line, for the message.
+
+    Returns:
+        int: The number.
+
+    Raises:
+        SvFormsFileError: If the cell is anything else.
+    """
+    if not (cell.isascii() and cell.isdigit()) or int(cell) < 1:
+        raise SvFormsFileError(
+            f"{where}: {column} is '{cell}', which is not a whole number of 1 or more"
+        )
+    return int(cell)
+
+
+def parse_forms(
+    text: str, defs: Iterable[SvDef], build: str
+) -> dict[tuple[str, str], tuple[SvForm, ...]]:
+    """Read the forms of one genome build from the text of a forms file.
+
+    Every line is checked, whichever build it is for. A line of the build in
+    use must also name a token that the database has for that build: ``defs``
+    are the definitions ``load_db_defs`` read for it. Lines of the other build
+    are not returned.
+
+    Nothing is repaired. A file that cannot be read exactly is an error that
+    names the line, because a form read wrongly would change which rows are
+    matched without a trace. Cells are read as written, with no quoting. A
+    blank line after the header holds no form and is passed over.
+
+    Args:
+        text (str): Contents of a forms file: a header line and one line per
+            form, tab-separated, with the columns ``FORM_COLUMNS``.
+        defs (Iterable[SvDef]): Structural definitions of the build in use.
+        build (str): The build in use, one of ``FORM_BUILDS``.
+
+    Returns:
+        dict[tuple[str, str], tuple[SvForm, ...]]: The forms of each token,
+            keyed by chromosome (no ``chr`` prefix) and token, in file order.
+
+    Raises:
+        SvFormsFileError: If the file is empty; the header is not the expected
+            one; a line has
+            the wrong number of cells; a build or row kind is unknown; a figure
+            is not a whole number; a low is above its high; a cell that must
+            be filled is empty; a line of the build in use names a token the
+            database does not have; or a form is written twice.
+        ValueError: If ``build`` is not one of ``FORM_BUILDS``.
+    """
+    if build not in FORM_BUILDS:
+        raise ValueError(f"build '{build}' is not one of {', '.join(FORM_BUILDS)}")
+
+    known_tokens = {(d.chrom, d.raw) for d in defs}
+    forms: dict[tuple[str, str], list[SvForm]] = {}
+    first_seen: dict[tuple, int] = {}
+
+    lines = text.splitlines()
+    if not lines:
+        raise SvFormsFileError(f"{FORMS_FILE} line 1: the file is empty")
+
+    for line_number, line in enumerate(lines, 1):
+        where = f"{FORMS_FILE} line {line_number}"
+        cells = line.split("\t")
+        if line_number == 1:
+            if tuple(cells) != FORM_COLUMNS:
+                raise SvFormsFileError(
+                    f"{where}: the columns are {cells}, expected {list(FORM_COLUMNS)}"
+                )
+            continue
+        if not line.strip():
+            continue
+        if len(cells) != len(FORM_COLUMNS):
+            raise SvFormsFileError(
+                f"{where}: {len(cells)} cells, expected {len(FORM_COLUMNS)}"
+            )
+        row = dict(zip(FORM_COLUMNS, cells))
+
+        if row["build"] not in FORM_BUILDS:
+            raise SvFormsFileError(
+                f"{where}: build '{row['build']}' is not one of "
+                f"{', '.join(FORM_BUILDS)}"
+            )
+        if row["row_kind"] not in FORM_ROW_KINDS:
+            raise SvFormsFileError(
+                f"{where}: row_kind '{row['row_kind']}' is not one of "
+                f"{', '.join(FORM_ROW_KINDS)}"
+            )
+        for column in _FORM_NEVER_EMPTY:
+            if not row[column].strip():
+                raise SvFormsFileError(f"{where}: {column} is empty")
+
+        figures: dict[str, int] = {}
+        for name in _FORM_RANGES:
+            low = _whole_number(row[f"{name}_low"], f"{name}_low", where)
+            high = _whole_number(row[f"{name}_high"], f"{name}_high", where)
+            if low > high:
+                raise SvFormsFileError(
+                    f"{where}: {name}_low {low} is above {name}_high {high}"
+                )
+            figures[f"{name}_low"] = low
+            figures[f"{name}_high"] = high
+        carriers = _whole_number(row["carriers"], "carriers", where)
+
+        chrom = row["chrom"].removeprefix("chr").removeprefix("CHR")
+        identity = (
+            row["build"],
+            chrom,
+            row["token"],
+            row["row_kind"],
+            *sorted(figures.items()),
+        )
+        if identity in first_seen:
+            raise SvFormsFileError(
+                f"{where}: the same form as line {first_seen[identity]}"
+            )
+        first_seen[identity] = line_number
+
+        if row["build"] != build:
+            continue
+        if (chrom, row["token"]) not in known_tokens:
+            raise SvFormsFileError(
+                f"{where}: token '{row['token']}' on chromosome {chrom} is not a "
+                f"structural definition of the database for {build}"
+            )
+        forms.setdefault((chrom, row["token"]), []).append(
+            SvForm(
+                build=row["build"],
+                chrom=chrom,
+                token=row["token"],
+                row_kind=row["row_kind"],
+                carriers=carriers,
+                examples=row["examples"],
+                input_kind=row["input"],
+                ruled=row["ruled"],
+                note=row["note"],
+                line=line_number,
+                **figures,
+            )
+        )
+
+    return {key: tuple(found) for key, found in forms.items()}
+
+
+def load_forms(
+    defs: Iterable[SvDef], build: str
+) -> dict[tuple[str, str], tuple[SvForm, ...]]:
+    """Read the forms of one genome build from the file shipped beside the database.
+
+    Args:
+        defs (Iterable[SvDef]): Structural definitions of the build in use.
+        build (str): The build in use, one of ``FORM_BUILDS``.
+
+    Returns:
+        dict[tuple[str, str], tuple[SvForm, ...]]: As ``parse_forms``.
+
+    Raises:
+        SvFormsFileError: As ``parse_forms``.
+    """
+    return parse_forms(load_forms_text(), defs, build)
 
 
 @dataclass(slots=True)
