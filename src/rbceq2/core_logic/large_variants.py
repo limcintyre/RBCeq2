@@ -28,9 +28,6 @@ class SvDef:
         length (int): Absolute length in bp (approximate for unitized inputs).
         raw (str): Raw token from the DB for traceability.
         id (str): Allele/db identifier if available.
-        tol_pos (int): Allowed ± positional tolerance in bp when matching.
-        tol_len (int): Allowed absolute length tolerance in bp.
-        tol_ratio (float): Allowed fractional tolerance on length for large SVs.
     """
 
     chrom: str
@@ -39,9 +36,6 @@ class SvDef:
     length: int
     raw: str
     id: str = "-"
-    tol_pos: int = 25_000
-    tol_len: int = 10_000
-    tol_ratio: float = 0.25
 
     @property
     def interval(self) -> tuple[int, int]:
