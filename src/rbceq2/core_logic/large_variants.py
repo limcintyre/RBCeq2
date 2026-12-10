@@ -1088,6 +1088,27 @@ def _parse_ci(val: str | None) -> ConfidenceInterval:
         return ConfidenceInterval()
 
 
+def is_breakend_alt(alt: str) -> bool:
+    """Is this ALT written in the bracket form of a breakend row?
+
+    Sequence alleles and symbolic alleles hold no bracket, so a bracket
+    anywhere in the ALT marks a breakend row.
+
+    Args:
+        alt (str): The ALT field.
+
+    Returns:
+        bool: True for a breakend ALT such as 'N]chr1:25399455]'.
+
+    Example:
+        >>> is_breakend_alt("N]chr1:25399455]"), is_breakend_alt("[chr1:25382768[N")
+        (True, True)
+        >>> is_breakend_alt("<DEL>"), is_breakend_alt("CATGAACTTACTGGG")
+        (False, False)
+    """
+    return "[" in alt or "]" in alt
+
+
 def _is_large_indel(ref: str, alt: str, threshold: int) -> bool:
     """Determine if REF/ALT implies a large indel.
 
@@ -1099,7 +1120,7 @@ def _is_large_indel(ref: str, alt: str, threshold: int) -> bool:
     Returns:
         bool: True if large indel detected.
     """
-    if alt == "." or alt == "*" or alt.startswith("<"):
+    if alt == "." or alt == "*" or alt.startswith("<") or is_breakend_alt(alt):
         return False
     for a in alt.split(","):
         if (
@@ -1135,6 +1156,8 @@ def sequence_indel_event(
         ('DEL', -12, 13)
         >>> sequence_indel_event("A", "C", 10) is None
         True
+        >>> sequence_indel_event("N", "N]chr1:25399455]", 10) is None
+        True
     """
     if not _is_large_indel(ref, alt, min_size):
         return None
@@ -1150,8 +1173,9 @@ def untyped_row_can_emit_event(ref: str, alt: str, min_size: int) -> bool:
     Exact for sequence alleles: True only when SvReader would emit the row at
     this threshold. A wholly symbolic ALT is answered True without looking
     further, because its size comes from INFO, which this function is not
-    given. Rows whose INFO names a type are outside its scope; the reader
-    decides those from INFO.
+    given. A breakend ALT is answered True as well: the reader types such a
+    row from its ALT and no size applies to it. Rows whose INFO names a type
+    are outside its scope; the reader decides those from INFO.
 
     Args:
         ref (str): REF allele sequence.
@@ -1167,7 +1191,7 @@ def untyped_row_can_emit_event(ref: str, alt: str, min_size: int) -> bool:
         >>> untyped_row_can_emit_event("A", "C,<NON_REF>", 10)
         False
     """
-    if alt.startswith("<") and alt.endswith(">"):
+    if (alt.startswith("<") and alt.endswith(">")) or is_breakend_alt(alt):
         return True
     inferred = sequence_indel_event(ref, alt, min_size)
     if inferred is None:
@@ -1636,6 +1660,9 @@ class SvReader:
             if svtype is None and alt_is_symbolic:
                 token = alt.strip("<>")
                 svtype = token.split(":")[0].upper()
+
+            if svtype is None and breakend_junction_ends(chrom, pos, alt):
+                svtype = "BND"  # a breakend row whose INFO names no type
 
             if svtype is None:
                 continue

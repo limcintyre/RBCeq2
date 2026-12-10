@@ -23,6 +23,7 @@ from rbceq2.core_logic.filter_semantics import (
 )
 from rbceq2.core_logic.large_variants import (
     ReadWindows,
+    is_breakend_alt,
     untyped_row_can_emit_event,
 )
 from rbceq2.core_logic.utils import BeyondLogicError
@@ -1670,6 +1671,10 @@ def filter_VCF_to_BG_variants(
     long enough for the 50 character test, and without this it never reaches the
     structural matcher.
 
+    The position of a breakend row (ALT in bracket form, such as 'N]1:25399455]') is
+    kept wherever it is, as that of a symbolic row is: both are structural rows, and
+    the structural reader gives the first as junctions.
+
     Args:
         df (pl.DataFrame): A Polars DataFrame containing VCF file data with columns
             such as "CHROM" and "POS".
@@ -1699,6 +1704,13 @@ def filter_VCF_to_BG_variants(
     massive_vars = set(
         df.filter((df["ALT"].str.contains("<")) | (df["ALT"].str.contains(">")))["LOCI"]
     )
+    # A breakend row is a structural row written with brackets in place of '<'.
+    breakends = set(
+        df.filter(
+            df["ALT"].str.contains("[", literal=True)
+            | df["ALT"].str.contains("]", literal=True)
+        )["LOCI"]
+    )
     # Interval block anchors supply no neighbouring concrete phased variant.
     is_block = pl.col("ALT").is_in(["<NON_REF>", "<*>"]) & (
         pl.col("INFO").str.contains(r"(?:^|;)END(?:=|;|$)").fill_null(False)
@@ -1716,7 +1728,12 @@ def filter_VCF_to_BG_variants(
             if read_windows.keeps(chrom, int(pos), ref, alt):
                 near_definition.add(locus)
     merged_set = (
-        neighbours | unique_variants | large_vars | massive_vars | near_definition
+        neighbours
+        | unique_variants
+        | large_vars
+        | massive_vars
+        | breakends
+        | near_definition
     )
     filtered_df = df.filter(pl.col("LOCI").is_in(merged_set))
     if filtered_df.height == 0:
@@ -2007,22 +2024,27 @@ def row_is_wanted(
     of GB in one process before the Pool is even created - so --processes could not affect
     it. With this it parses 1,868.
 
-    The five clauses mirror filter_VCF_to_BG_variants exactly:
+    The six clauses mirror filter_VCF_to_BG_variants exactly:
 
     - at a database locus                      -> its unique_variants set
     - REF or ALT longer than 50 characters     -> its large_vars
     - ALT symbolic, ie '<DEL>'                 -> its massive_vars
+    - ALT a breakend, ie 'N]1:25399455]'       -> its breakends
     - chr9 and phased                          -> its find_phased_neighbors
     - ordinary, of --min_size or more, and
       starting near a structural definition    -> its near_definition
 
-    The fifth applies only with read_windows. It is for the structural matcher, which
+    A breakend row is a structural row written with brackets where a symbolic row has
+    '<'. It is kept wherever a symbolic row is, so that the structural reader can give
+    it as a junction; it was dropped only because the symbolic test looks for '<'.
+
+    The sixth applies only with read_windows. It is for the structural matcher, which
     compares a row with a definition of 30 bp or more when the row starts within the
     definition's start allowance. A row of 10 to 50 bp written as plain sequence there
     passes none of the first four, so it was dropped before the matcher could see it.
     The windows come from the same figures the matcher uses; see ReadWindows.
 
-    The last is the awkward one and the reason this is not simply 'is it a database locus'.
+    The chr9 clause is the awkward one and the reason this is not simply 'is it a database locus'.
     find_phased_neighbors rescues ABO c.261delG by taking the two phased loci either side of
     two fixed positions, and how far away those are depends on how sparse phasing is there.
     Windowing chr9 by position was measured against ten phased files and even 100kb picked a
@@ -2051,6 +2073,8 @@ def row_is_wanted(
         or len(alt) > 50
         or (chrom == "9" and "PS" in fmt)
     ):
+        return True
+    if is_breakend_alt(alt):
         return True
     if "<" not in alt and ">" not in alt:
         return read_windows is not None and read_windows.keeps(chrom, pos, ref, alt)

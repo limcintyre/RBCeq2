@@ -150,7 +150,12 @@ class TestRowIsWanted(unittest.TestCase):
         for min_size in (None, 10):
             with self.subTest(min_size=min_size):
                 self.assertFalse(self.wanted(500, "A", "C", min_size=min_size))
-                self.assertFalse(self.wanted(500, "N", "N]1:900]", min_size=min_size))
+
+    def test_a_breakend_row_is_kept_as_a_symbolic_row_is(self):
+        for min_size in (None, 10):
+            with self.subTest(min_size=min_size):
+                self.assertTrue(self.wanted(500, "N", "N]1:900]", min_size=min_size))
+                self.assertTrue(self.wanted(500, "N", "[1:900[N", min_size=min_size))
 
 
 class TestReadVcfPlaceholderRows(unittest.TestCase):

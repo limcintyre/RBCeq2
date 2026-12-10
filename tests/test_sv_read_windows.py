@@ -205,13 +205,18 @@ class TestNamedRowsAgainstTheDatabase(unittest.TestCase):
                 )
                 self.assertEqual(self.matched(*row), {})
 
+    def test_a_breakend_row_is_kept_by_its_own_clause_not_by_a_window(self):
+        row = ("1", HG03410_POS, "N", "N]1:25329024]")
+        self.assertFalse(self.windows.keeps(*row))
+        self.assertTrue(row_is_wanted(*row, "GT", set(), ".", 10, self.windows))
+        self.assertTrue(row_is_wanted(*row, "GT", set()))
+
     def test_rows_still_not_kept(self):
         wanted = lambda chrom, pos, ref, alt: row_is_wanted(  # noqa: E731
             chrom, pos, ref, alt, "GT", set(), ".", 10, self.windows
         )
         self.assertFalse(wanted("1", HG03410_POS, "A", "C"))
         self.assertFalse(wanted("1", 1000000, "ACGTACGTACGTA", "A"))
-        self.assertFalse(wanted("1", HG03410_POS, "N", "N]1:25329024]"))
         # JK*01N.12 (15 bp) and JK*02N.22 (10 bp) have no window of their own.
         self.assertFalse(wanted("18", 45736520, "ACGTACGTACGTA", "A"))
 
