@@ -16,6 +16,7 @@ from rbceq2.core_logic.large_variants import (
     SvMatcher,
     SvReader,
     is_breakend_alt,
+    load_coding_exons,
     load_db_defs,
     load_forms,
     sequence_indel_event,
@@ -118,7 +119,10 @@ class TestNothingElseChanges(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.defs = load_db_defs(prepare_db(), svtoken_col="GRCh38")
-        cls.matcher = SvMatcher(forms=load_forms(cls.defs, "GRCh38"))
+        cls.matcher = SvMatcher(
+            forms=load_forms(cls.defs, "GRCh38"),
+            exons=load_coding_exons("GRCh38"),
+        )
 
     def matched(self, rows):
         path = written(rows)

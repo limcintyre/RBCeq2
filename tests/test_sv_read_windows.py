@@ -12,6 +12,7 @@ import unittest
 import pandas as pd
 
 from rbceq2.core_logic.large_variants import (
+    CodingExons,
     ReadWindows,
     SvDef,
     SvMatcher,
@@ -150,7 +151,7 @@ class TestNamedRowsAgainstTheDatabase(unittest.TestCase):
     def setUpClass(cls):
         cls.defs = load_db_defs(prepare_db(), svtoken_col="GRCh38")
         cls.windows = read_windows(cls.defs, 10)
-        cls.matcher = SvMatcher(forms={})
+        cls.matcher = SvMatcher(forms={}, exons=CodingExons("GRCh38", []))
 
     def matched(self, chrom, pos, ref, alt, info="."):
         events = list(SvReader(one_row_frame(chrom, pos, ref, alt, info)).events())
@@ -261,7 +262,7 @@ class TestReadOfAFile(unittest.TestCase):
         def matched(windows):
             kept = filter_VCF_to_BG_variants(self.frame(windows), self.LOCI, windows)
             events = list(SvReader(kept, min_size=10).events())
-            found = SvMatcher(forms={}).match([RHD_08N_01], events)
+            found = SvMatcher(forms={}, exons=CodingExons("GRCh38", [])).match([RHD_08N_01], events)
             return [(m.db.id, m.vcf.pos, m.distance) for m in found]
 
         self.assertEqual(matched(None), [])

@@ -150,10 +150,19 @@ class TestRowsAgainstShippedForms(unittest.TestCase):
     def test_rows_outside_a_form_do_not_fit(self):
         self.check(OUTSIDE)
 
-    def test_the_shipped_file_holds_four_forms_of_three_definitions(self):
+    def test_the_shipped_file_holds_seven_forms_of_six_definitions(self):
+        # The last three record that a definition has been observed; its
+        # carriers meet the criteria from the token too.
         self.assertEqual(
             {token: len(forms) for token, forms in self.forms.items()},
-            {RHD_DELETION: 2, GYPB_110KB: 1, GYPB_19KB: 1},
+            {
+                RHD_DELETION: 2,
+                GYPB_110KB: 1,
+                GYPB_19KB: 1,
+                ("4", "143991719_del_103kb"): 1,  # GYPB*05N.02
+                ("4", "143858891_del_224kb"): 1,  # GYPB*05N.05
+                ("4", "143999961_dup_119kb"): 1,  # GYP*401.02
+            },
         )
         self.assertEqual(
             [f.input_kind for f in self.forms[RHD_DELETION]], [ALIGNER_A, ALIGNER_B]

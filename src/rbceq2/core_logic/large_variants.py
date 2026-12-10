@@ -126,6 +126,35 @@ def parse_db_token(chrom: str, token: str, db_id: str = "-") -> SvDef | None:
     return None
 
 
+def written_as_a_size(token: str) -> bool:
+    """Say whether a token gives its event as a position, a kind and a size.
+
+    Such a token (``25272547_DEL_59419``, ``143914828_del_110kb``) was set at
+    the resolution of exons. A token that spells out its sequences
+    (``<pos>_<REF>_<ALT>``) states its event to the base and is not one.
+
+    Args:
+        token (str): Database token, as written.
+
+    Returns:
+        bool: True for a deletion, duplication or insertion written as a size.
+
+    Example:
+        >>> written_as_a_size("25272547_DEL_59419")
+        True
+        >>> written_as_a_size("143999961_dup_119kb")
+        True
+        >>> written_as_a_size("25301629_CGTGGTGACAGCCA_C")
+        False
+    """
+    parts = token.strip().split("_")
+    return (
+        len(parts) >= 3
+        and parts[0].isdigit()
+        and parts[1].lower() in ("del", "dup", "ins")
+    )
+
+
 # The matching criteria for one row against one definition. Every figure is
 # taken from the definition's own size, never from the row's.
 EXACT_BELOW_BP = 30  # a definition shorter than this is matched exactly
@@ -731,6 +760,48 @@ class CodingExons:
         )
 
 
+def describe_exons(exons: Iterable[CodingExon]) -> str:
+    """Write a set of coding exons in one word, for the debug record.
+
+    Genes come in order of position and each gene's exons as runs of numbers.
+    The text holds no space, so it can stand as one value on a log line.
+
+    Args:
+        exons (Iterable[CodingExon]): Exons, as ``CodingExons.touched`` gives
+            them.
+
+    Returns:
+        str: For example ``GYPE:1-3,GYPB:1-5``; empty for no exon.
+
+    Example:
+        >>> describe_exons([
+        ...     CodingExon("4", 143999411, 143999449, "GYPB", 3),
+        ...     CodingExon("4", 144001185, 144001283, "GYPB", 2),
+        ...     CodingExon("4", 144101300, 144101400, "GYPA", 5),
+        ...     CodingExon("4", 144104000, 144104100, "GYPA", 3),
+        ... ])
+        'GYPB:2-3,GYPA:3+5'
+    """
+    numbers: dict[str, list[int]] = {}
+    for exon in sorted(exons):
+        numbers.setdefault(exon.gene, []).append(exon.number)
+    genes = []
+    for gene, found in numbers.items():
+        runs: list[list[int]] = []
+        for number in sorted(set(found)):
+            if runs and number == runs[-1][1] + 1:
+                runs[-1][1] = number
+            else:
+                runs.append([number, number])
+        genes.append(
+            f"{gene}:"
+            + "+".join(
+                str(low) if low == high else f"{low}-{high}" for low, high in runs
+            )
+        )
+    return ",".join(genes)
+
+
 def load_coding_exons_text() -> str:
     """Read the coding exons file from the package resources.
 
@@ -920,12 +991,15 @@ class MatchResult:
         distance (int): How far the row is from what it was matched to, in bp:
             ``pos_delta + len_delta``. Lower is closer.
         pos_delta (int): Difference in start, in bp. From the definition's
-            token when the row met the criteria from the token; from the
-            form's range of starts (0 inside it) when it fitted a form.
+            token when the row met the criteria from the token or was matched
+            by its exons; from the form's range of starts (0 inside it) when
+            it fitted a form.
         len_delta (int): Difference in length, in bp, measured the same way.
         variant (str): The row as the variant table writes it.
-        form (SvForm | None): The recorded form the row fitted, or None when
-            it met the criteria from the token.
+        form (SvForm | None): The recorded form the row fitted, or None.
+        exons (tuple[CodingExon, ...]): The coding exons the row and the
+            definition both hold, when the row was matched by them: the best
+            guess for a definition never observed. Empty otherwise.
     """
 
     db: SvDef
@@ -935,17 +1009,21 @@ class MatchResult:
     len_delta: int
     variant: str
     form: SvForm | None = None
+    exons: tuple[CodingExon, ...] = ()
 
     @property
     def matched_by(self) -> str:
         """Say how the row was matched, for the debug record.
 
         Returns:
-            str: ``token``, or the forms file and line of the form it fitted.
+            str: ``token``; the forms file and line of the form it fitted; or
+            ``best_guess_exons(...)`` with the coding exons it was matched by.
         """
-        if self.form is None:
-            return "token"
-        return f"form({FORMS_FILE}:{self.form.line})"
+        if self.form is not None:
+            return f"form({FORMS_FILE}:{self.form.line})"
+        if self.exons:
+            return f"best_guess_exons({describe_exons(self.exons)})"
+        return "token"
 
     def __repr__(self) -> str:
         return (
@@ -969,27 +1047,43 @@ def _beyond_range(value: int, low: int, high: int) -> int:
 class SvMatcher:
     """Match structural rows to database definitions by fixed criteria.
 
-    A row is matched to a definition in one of two ways:
+    A row is matched to a definition in one of three ways:
 
       - from the token: the row is the definition's kind (``same_kind``) and
         its start and length meet ``meets_matching_criteria`` against the
         definition's own position and size;
       - through a form: the row fits a recorded form of the definition
-        (``fits_form``).
+        (``fits_form``);
+      - by its exons, the best guess for a definition never observed: the row
+        is the definition's kind, holds exactly the coding exons the
+        definition holds, and its length is within 0.2 x the definition's
+        size (``_same_exons``).
+
+    A definition is observed when the forms file has a line for it in the
+    build in use. Such a definition is matched from its token and its forms
+    alone, never by exons: its breakpoints are known, and exons cannot tell
+    two events apart that hold the same ones.
 
     Nothing else is read. No depth, support, quality or FILTER figure of a row
-    decides whether it is matched, and no allowance grows with the size of the
-    event or the confidence interval a row reports.
+    decides whether it is matched, and no allowance on position grows with the
+    size of the event or the confidence interval a row reports.
 
     Attributes:
         forms (Mapping[tuple[str, str], tuple[SvForm, ...]]): The recorded
             forms of the build in use, by chromosome and token, as
             ``load_forms`` returns them. It has no default: a matcher built
             without the forms would match fewer rows without a trace. Pass an
-            empty mapping to match from the tokens alone.
+            empty mapping to match with no definition observed.
+        exons (CodingExons): The coding exons of the build in use, as
+            ``load_coding_exons`` returns them. No default, for the same
+            reason. Pass an empty table to match nothing by exons.
     """
 
     forms: Mapping[tuple[str, str], tuple[SvForm, ...]]
+    exons: CodingExons
+    _exons_of_token: dict[tuple[str, str], tuple[CodingExon, ...]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     def _length(self, ev: SvEvent) -> int:
         """Compute absolute length for a VCF event.
@@ -1002,12 +1096,67 @@ class SvMatcher:
         """
         return abs(ev.svlen or ev.size)
 
-    def fit(self, db: SvDef, ev: SvEvent) -> MatchResult | None:
-        """Match one row to one definition, from the token or through a form.
+    def _same_exons(
+        self, db: SvDef, ev: SvEvent, row_length: int
+    ) -> tuple[CodingExon, ...]:
+        """Give the coding exons a row is matched to a definition by, if any.
 
-        Where the row is matched both ways, or through several forms, the
-        closest is reported; at equal distance the token comes first, then
-        the forms in file order.
+        The best guess for a definition never observed. The database set such
+        a definition's position and size at the resolution of exons, so the
+        row is compared by the exons it holds and not by where it starts. All
+        of these must hold:
+
+          - the definition is written as a size, as a deletion or a
+            duplication (``written_as_a_size``). A definition written as an
+            insertion is not matched this way: its token gives a stretch
+            without saying whether that is where sequence arrives or where it
+            is copied from;
+          - the forms file has no line for it, so it has not been observed;
+          - the row's length is within 0.2 x the definition's size (limit
+            inclusive, in whole numbers);
+          - the row is a deletion or a duplication with a stretch of its own;
+          - the definition holds at least one coding exon, and the row holds
+            exactly the same ones. The definition's stretch is the base after
+            its position and as many bases as its size; the row's is the base
+            after its position to its end.
+
+        The caller has already found the row to be the definition's kind.
+
+        Args:
+            db (SvDef): Database definition.
+            ev (SvEvent): Row of the file.
+            row_length (int): Absolute length of the row in bp.
+
+        Returns:
+            tuple[CodingExon, ...]: The exons both hold, or empty if the row
+            is not matched this way.
+        """
+        if db.svtype not in ("DEL", "DUP") or not written_as_a_size(db.raw):
+            return ()
+        if self.forms.get((db.chrom, db.raw)):
+            return ()
+        if LENGTH_SIZE_DIVISOR * abs(row_length - db.length) > db.length:
+            return ()
+        if ev.svtype not in ("DEL", "DUP") or ev.end <= ev.pos:
+            return ()
+        key = (db.chrom, db.raw)
+        if key not in self._exons_of_token:
+            self._exons_of_token[key] = self.exons.touched(
+                db.chrom, db.pos + 1, db.pos + db.length
+            )
+        of_definition = self._exons_of_token[key]
+        if not of_definition:
+            return ()
+        of_row = self.exons.touched(ev.chrom, ev.pos + 1, ev.end)
+        return of_row if of_row == of_definition else ()
+
+    def fit(self, db: SvDef, ev: SvEvent) -> MatchResult | None:
+        """Match one row to one definition: token, form or exons.
+
+        The exons are tried only where the row does not meet the criteria
+        from the token. Where the row is matched in several ways, or through
+        several forms, the closest is reported; at equal distance the token
+        or the exons come first, then the forms in file order.
 
         Args:
             db (SvDef): Database definition.
@@ -1018,16 +1167,19 @@ class SvMatcher:
             to the definition.
         """
         row_length = self._length(ev)
-        ways: list[tuple[int, int, SvForm | None]] = []
+        ways: list[tuple[int, int, SvForm | None, tuple[CodingExon, ...]]] = []
 
         if same_kind(db.svtype, ev.svtype):
             def_start, row_start = positions_to_compare(
                 db.svtype, db.pos, db.length, ev.svtype, ev.pos, ev.end
             )
+            from_token = (abs(row_start - def_start), abs(row_length - db.length))
             if meets_matching_criteria(def_start, db.length, row_start, row_length):
-                ways.append(
-                    (abs(row_start - def_start), abs(row_length - db.length), None)
-                )
+                ways.append((*from_token, None, ()))
+            else:
+                held = self._same_exons(db, ev, row_length)
+                if held:
+                    ways.append((*from_token, None, held))
 
         for form in self.forms.get((db.chrom, db.raw), ()):
             if fits_form(form, ev.svtype, ev.pos, ev.end, row_length):
@@ -1036,13 +1188,14 @@ class SvMatcher:
                         _beyond_range(ev.pos, form.start_low, form.start_high),
                         _beyond_range(row_length, form.length_low, form.length_high),
                         form,
+                        (),
                     )
                 )
 
         if not ways:
             return None
         # min keeps the first of equal distances: the token, then file order.
-        pos_delta, len_delta, form = min(ways, key=lambda way: way[0] + way[1])
+        pos_delta, len_delta, form, held = min(ways, key=lambda way: way[0] + way[1])
         return MatchResult(
             db=db,
             vcf=ev,
@@ -1051,6 +1204,7 @@ class SvMatcher:
             len_delta=len_delta,
             variant=ev.variant,
             form=form,
+            exons=held,
         )
 
     def match(

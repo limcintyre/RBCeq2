@@ -2,6 +2,7 @@ import unittest
 import pandas as pd
 from rbceq2.core_logic.large_variants import (
     _parse_length_unit,
+    CodingExons,
     parse_db_token,
     SvDef,
     SvEvent,
@@ -100,7 +101,7 @@ class TestSvMatcher(unittest.TestCase):
     """
 
     def setUp(self):
-        self.matcher = SvMatcher(forms={})
+        self.matcher = SvMatcher(forms={}, exons=CodingExons("GRCh38", []))
 
     def _make_event(self, pos, end, svtype, length, **more):
         return SvEvent(

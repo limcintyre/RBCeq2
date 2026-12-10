@@ -1,7 +1,12 @@
 """The exact row is selected over a nearby one, whatever the input order."""
 import unittest
 
-from rbceq2.core_logic.large_variants import SvEvent, SvMatcher, parse_db_token
+from rbceq2.core_logic.large_variants import (
+    CodingExons,
+    SvEvent,
+    SvMatcher,
+    parse_db_token,
+)
 from rbceq2.db.db import prepare_db
 
 
@@ -31,7 +36,7 @@ class TestExactSvMatchTies(unittest.TestCase):
 
         exact, nearby = event(0, '0/1'), event(11, '1/1')
         events = [exact, nearby] if exact_first else [nearby, exact]
-        matches = SvMatcher(forms={}).match([definition], events)
+        matches = SvMatcher(forms={}, exons=CodingExons("GRCh38", [])).match([definition], events)
         self.assertEqual(len(matches), 1)
         chosen = matches[0]
         self.assertIs(chosen.vcf, exact)
@@ -63,7 +68,7 @@ class TestExactSvMatchTies(unittest.TestCase):
 
         less_error = event(100, 0, '0/1')
         more_error = event(0, 1000, '1/1')
-        matcher = SvMatcher(forms={})
+        matcher = SvMatcher(forms={}, exons=CodingExons("GRCh38", []))
         self.assertEqual(matcher.fit(definition, less_error).distance, 100)
         self.assertEqual(matcher.fit(definition, more_error).distance, 1000)
         for events in ([less_error, more_error], [more_error, less_error]):

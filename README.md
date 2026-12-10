@@ -109,6 +109,14 @@ twice the definition's size, and never more than 300 bp, and whose length is wit
 (`resources/sv_forms.tsv`). A row matched to several definitions is kept for the
 closest.
 
+The database gives most large events as a position and a size, set at the resolution
+of exons. A definition written that way, as a deletion or a duplication, that has no
+recorded form has not been observed, and is also matched by a best guess: a deletion
+or duplication row that holds exactly the coding exons the definition holds
+(`resources/coding_exons.tsv`) and whose length is within 0.2 x its size. The debug
+record marks such a match `best_guess_exons`. A definition with a recorded form is
+matched from its position and its forms alone.
+
 ### FILTER and missing data
 
 By default, `PASS` and absent filtering (`.` or empty) do not exclude an allele.

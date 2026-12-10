@@ -19,8 +19,10 @@ from dataclasses import replace
 from typing import NamedTuple
 
 from rbceq2.core_logic.large_variants import (
+    CodingExons,
     SvEvent,
     SvMatcher,
+    load_coding_exons,
     load_db_defs,
     load_forms,
     select_best_per_vcf,
@@ -90,10 +92,6 @@ def stated(sample: str, chrom: str, start: int, ref: str, alt: str) -> SvEvent:
 
 # Rows matched from the definition's own token: (row, allele, distance).
 FROM_THE_TOKEN = [
-    (Row("HG01948", ALIGNER_A, "4", "DEL", 143858891, 144082966, 224075),
-     "GYPB*05N.05", 75),
-    (Row("HG01241", ALIGNER_A, "4", "DEL", 143991846, 144095101, 103255),
-     "GYPB*05N.02", 127 + 255),
     (Row("HG01566", ALIGNER_A, "9", "DEL", 133252414, 133258231, 5817),
      "ABO*O.16", 1 + 183),
     (Row("HG01597", ALIGNER_B, "X", "DEL", 2776660, 2890506, 113846),
@@ -117,8 +115,6 @@ FROM_THE_TOKEN = [
      "RHD*01W.150", 0),
     (Row("NA20867", ALIGNER_B, "1", "DUP", 25284749, 25296782, 12033),
      "RHD*01W.150", 1),
-    (Row("HG00692", ALIGNER_A, "4", "DUP", 143999961, 144119263, 119302),
-     "GYP*401.02", 302),
 ]
 
 # Rows matched through a recorded form: (row, allele, the form's lengths,
@@ -152,6 +148,19 @@ THROUGH_A_FORM = [
      "GYPB*05N.03", (18606, 18606), 2),
 ]
 
+# Rows of three definitions whose token sits at the observed place: (row,
+# allele, the form's lengths, distance from the token). The carriers meet the
+# criteria from the token; the form line records that the definition has been
+# observed, and inside it the row is at no distance.
+OBSERVED_AT_THE_TOKEN = [
+    (Row("HG01948", ALIGNER_A, "4", "DEL", 143858891, 144082966, 224075),
+     "GYPB*05N.05", (224075, 224076), 75),
+    (Row("HG01241", ALIGNER_A, "4", "DEL", 143991846, 144095101, 103255),
+     "GYPB*05N.02", (103254, 103259), 127 + 255),
+    (Row("HG00692", ALIGNER_A, "4", "DUP", 143999961, 144119263, 119302),
+     "GYP*401.02", (119302, 119302), 302),
+]
+
 # Rows given to no definition: (row, what the row is).
 NOT_MATCHED = [
     (Row("HG02478", ALIGNER_A, "4", "DEL", 143832504, 144032744, 200240),
@@ -181,7 +190,10 @@ class TestNamedRowsThroughTheMatcher(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.defs = load_db_defs(prepare_db(), svtoken_col="GRCh38")
-        cls.matcher = SvMatcher(forms=load_forms(cls.defs, "GRCh38"))
+        cls.matcher = SvMatcher(
+            forms=load_forms(cls.defs, "GRCh38"),
+            exons=load_coding_exons("GRCh38"),
+        )
         cls.token_of = {d.id: d.raw for d in cls.defs}
 
     def given_to(self, *events: SvEvent):
@@ -217,6 +229,26 @@ class TestNamedRowsThroughTheMatcher(unittest.TestCase):
                 )
                 self.assertTrue(match.matched_by.startswith("form("), label)
                 self.assertEqual(match.distance, distance, label)
+
+    def test_rows_of_a_definition_observed_at_its_token(self):
+        from_tokens_alone = SvMatcher(forms={}, exons=CodingExons("GRCh38", []))
+        for row, allele, form_lengths, from_token in OBSERVED_AT_THE_TOKEN:
+            label = f"{row.sample}, {row.source}: {row.chrom}:{row.start}"
+            with self.subTest(row=label, definition=allele):
+                match = self.only_match(symbolic(row), label)
+                self.assertEqual(match.db.raw, self.token_of[allele], label)
+                self.assertEqual(
+                    (match.form.length_low, match.form.length_high),
+                    form_lengths,
+                    label,
+                )
+                self.assertEqual(match.distance, 0, label)
+                (alone,) = from_tokens_alone.match(self.defs, [symbolic(row)])
+                self.assertEqual(
+                    (alone.db.id, alone.matched_by, alone.distance),
+                    (allele, "token", from_token),
+                    label,
+                )
 
     def test_rows_given_to_no_definition(self):
         for row, why in NOT_MATCHED:
@@ -324,7 +356,7 @@ class TestNamedRowsThroughTheMatcher(unittest.TestCase):
 
     def test_without_the_forms_the_rhd_deletion_rows_are_not_matched(self):
         """The forms are what carries these rows; the criteria alone do not."""
-        from_tokens_alone = SvMatcher(forms={})
+        from_tokens_alone = SvMatcher(forms={}, exons=CodingExons("GRCh38", []))
         for row, allele, _, _ in THROUGH_A_FORM:
             with self.subTest(sample=row.sample, source=row.source):
                 matched = from_tokens_alone.match(self.defs, [symbolic(row)])

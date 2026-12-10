@@ -15,6 +15,7 @@ import pandas as pd
 from rbceq2.core_logic.large_variants import (
     KEEPS_LEFT,
     KEEPS_RIGHT,
+    CodingExons,
     Junction,
     JunctionEnd,
     SvMatcher,
@@ -524,7 +525,7 @@ class TestAJunctionIsMatchedToNothing(unittest.TestCase):
     def test_no_carrier_row_meets_a_definition(self):
         # The conversion's token pair is a deletion of 5,784 bp at 25,300,945 and
         # an insertion of 6,431 bp at 25,385,710. A junction is neither.
-        matcher = SvMatcher(forms={})
+        matcher = SvMatcher(forms={}, exons=CodingExons("GRCh38", []))
         for name, rows in (
             ("HG01107", HG01107),
             ("HG03198", HG03198),

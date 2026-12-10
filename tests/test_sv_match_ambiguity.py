@@ -6,7 +6,13 @@ import unittest
 
 import pandas as pd
 
-from rbceq2.core_logic.large_variants import SvDef, SvEvent, SvMatcher, SvReader
+from rbceq2.core_logic.large_variants import (
+    CodingExons,
+    SvDef,
+    SvEvent,
+    SvMatcher,
+    SvReader,
+)
 from rbceq2.core_logic.utils import BeyondLogicError
 
 
@@ -15,7 +21,7 @@ class TestSvMatchAmbiguity(unittest.TestCase):
 
     def setUp(self):
         self.db = SvDef("6", 100000, "DEL", 1000, "100000_del_1kb", id="I*test")
-        self.matcher = SvMatcher(forms={})
+        self.matcher = SvMatcher(forms={}, exons=CodingExons("GRCh38", []))
         self.event = SvEvent(
             chrom="6", pos=100000, end=101000, svtype="DEL", svlen=-1000,
             alt="<DEL>", id="call1", qual="40", variant="6:100000_A_<DEL>",

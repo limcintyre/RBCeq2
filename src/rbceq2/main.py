@@ -57,6 +57,7 @@ from rbceq2.IO.vcf import (
 
 from rbceq2.core_logic.large_variants import (
     SvReader,
+    load_coding_exons,
     load_db_defs,
     load_forms,
     read_windows,
@@ -219,11 +220,12 @@ def main():
     db = Db(ref=args.reference_genome, df=db_df)
     logger.info("Db object initialized.")
 
-    # A forms file that cannot be read exactly stops the run here, before any
-    # sample, and not once per sample.
+    # A forms file or a coding exons file that cannot be read exactly stops the
+    # run here, before any sample, and not once per sample.
     load_forms(
         load_db_defs(db.df, svtoken_col=args.reference_genome), args.reference_genome
     )
+    load_coding_exons(args.reference_genome)
 
     # Only a cohort read in main can be scanned here; the per file path scans its own
     # file inside find_hits, where it is already reading it.
@@ -545,7 +547,10 @@ def find_hits(
     reader = SvReader(df=vcf.df, min_size=args.min_size)
     events = list(reader.events())
 
-    matcher = SvMatcher(forms=load_forms(db_defs, args.reference_genome))
+    matcher = SvMatcher(
+        forms=load_forms(db_defs, args.reference_genome),
+        exons=load_coding_exons(args.reference_genome),
+    )
     matches = matcher.match(db_defs, events)
     best = select_best_per_vcf(matches)
     var_map = {}
