@@ -617,6 +617,299 @@ def load_forms(
     return parse_forms(load_forms_text(), defs, build)
 
 
+# Coding exons. The database writes a large event as a position and a size, and
+# those were set at the resolution of exons: such a token starts and ends at
+# coding exons, and the true breakpoints lie in the introns either side. The
+# exons a row changes can therefore be compared with the exons a definition
+# changes where their positions cannot. The exons live in a file beside the
+# database, one line per coding exon, for both genome builds.
+EXONS_FILE = "coding_exons.tsv"
+EXON_COLUMNS = (
+    "build",
+    "gene",
+    "chrom",
+    "strand",
+    "transcript",
+    "coding_exon",
+    "start",
+    "end",
+)
+_EXON_NEVER_EMPTY = ("gene", "chrom", "transcript")
+
+
+class CodingExonsFileError(ValueError):
+    """The coding exons file cannot be read exactly as it is written."""
+
+
+@dataclass(slots=True, frozen=True, order=True)
+class CodingExon:
+    """One coding exon of one gene in one genome build.
+
+    The fields are ordered so that exons sort by place on the chromosome.
+
+    Attributes:
+        chrom (str): Chromosome name (no ``chr`` prefix).
+        start (int): First coding base of the exon (1-based).
+        end (int): Last coding base of the exon (1-based, inclusive).
+        gene (str): Gene name.
+        number (int): Number of the exon among the gene's coding exons, from 1
+            in the direction of the transcript. An exon with no coding base is
+            not counted.
+    """
+
+    chrom: str
+    start: int
+    end: int
+    gene: str
+    number: int
+
+
+class CodingExons:
+    """The coding exons of one genome build.
+
+    Built by ``parse_coding_exons``; the exons are kept per chromosome in
+    order of position, so every answer comes back in the same order.
+    """
+
+    def __init__(self, build: str, exons: Iterable[CodingExon]) -> None:
+        """Keep the exons of one build.
+
+        Args:
+            build (str): The build the positions are in.
+            exons (Iterable[CodingExon]): Its coding exons, in any order.
+        """
+        self.build = build
+        by_chrom: dict[str, list[CodingExon]] = defaultdict(list)
+        for exon in exons:
+            by_chrom[exon.chrom].append(exon)
+        self._by_chrom = {
+            chrom: tuple(sorted(found)) for chrom, found in by_chrom.items()
+        }
+
+    def __len__(self) -> int:
+        """Number of coding exons held."""
+        return sum(len(found) for found in self._by_chrom.values())
+
+    def genes(self) -> tuple[str, ...]:
+        """Names of the genes held, in alphabetical order."""
+        return tuple(
+            sorted({e.gene for found in self._by_chrom.values() for e in found})
+        )
+
+    def touched(self, chrom: str, first: int, last: int) -> tuple[CodingExon, ...]:
+        """Give the coding exons with at least one base in a stretch.
+
+        Args:
+            chrom (str): Chromosome, with or without a ``chr`` prefix.
+            first (int): First base of the stretch (1-based).
+            last (int): Last base of the stretch (inclusive).
+
+        Returns:
+            tuple[CodingExon, ...]: The exons, in order of position. Empty if
+                the stretch holds no coding base of a gene in the table.
+
+        Example:
+            The first two coding exons of a gene on the forward strand. A
+            stretch that ends one base short of the second exon touches the
+            first alone.
+
+            >>> exons = CodingExons("GRCh38", [
+            ...     CodingExon("1", 25272548, 25272695, "RHD", 1),
+            ...     CodingExon("1", 25284573, 25284759, "RHD", 2),
+            ... ])
+            >>> [e.number for e in exons.touched("chr1", 25272000, 25284572)]
+            [1]
+            >>> [e.number for e in exons.touched("1", 25272695, 25284573)]
+            [1, 2]
+            >>> exons.touched("1", 25272696, 25284572)
+            ()
+        """
+        return tuple(
+            exon
+            for exon in self._by_chrom.get(_without_chr(chrom), ())
+            if exon.end >= first and exon.start <= last
+        )
+
+
+def load_coding_exons_text() -> str:
+    """Read the coding exons file from the package resources.
+
+    Returns:
+        str: The contents of the file.
+
+    Raises:
+        Exception: If the file cannot be read. A missing file is a broken
+            install; an empty default would silently change which rows are
+            matched.
+    """
+    resource_path = importlib.resources.files("rbceq2").joinpath(
+        "resources", EXONS_FILE
+    )
+    return resource_path.read_text(encoding="utf-8")
+
+
+def _exon_number(cell: str, column: str, where: str) -> int:
+    """Read one cell of the coding exons file as a whole number of one or more.
+
+    Args:
+        cell (str): The cell as written.
+        column (str): Its column, for the message.
+        where (str): File and line, for the message.
+
+    Returns:
+        int: The number.
+
+    Raises:
+        CodingExonsFileError: If the cell is anything else.
+    """
+    if not (cell.isascii() and cell.isdigit()) or int(cell) < 1:
+        raise CodingExonsFileError(
+            f"{where}: {column} is '{cell}', which is not a whole number of 1 or more"
+        )
+    return int(cell)
+
+
+def parse_coding_exons(text: str, build: str) -> CodingExons:
+    """Read the coding exons of one genome build from the text of the file.
+
+    Every line is checked, whichever build it is for; lines of the other build
+    are not returned. The lines of one gene in one build are one transcript:
+    they name one chromosome, one strand and one transcript, their numbers run
+    from 1 without a gap in file order, and each exon lies after the one
+    before it in the direction of the transcript.
+
+    Nothing is repaired. A file that cannot be read exactly is an error that
+    names the line, because an exon read wrongly would change which rows are
+    matched without a trace. Cells are read as written, with no quoting. A
+    blank line after the header holds no exon and is passed over.
+
+    Args:
+        text (str): Contents of a coding exons file: a header line and one
+            line per coding exon, tab-separated, with the columns
+            ``EXON_COLUMNS``.
+        build (str): The build in use, one of ``FORM_BUILDS``.
+
+    Returns:
+        CodingExons: The coding exons of the build in use.
+
+    Raises:
+        CodingExonsFileError: If the file is empty; the header is not the
+            expected one; a line has the wrong number of cells; a build or
+            strand is unknown; a figure is not a whole number; a start is
+            above its end; a cell that must be filled is empty; a gene's
+            lines disagree on chromosome, strand or transcript; its numbers
+            do not run from 1 without a gap; or an exon does not lie after
+            the one before it.
+        ValueError: If ``build`` is not one of ``FORM_BUILDS``.
+    """
+    if build not in FORM_BUILDS:
+        raise ValueError(f"build '{build}' is not one of {', '.join(FORM_BUILDS)}")
+
+    lines = text.splitlines()
+    if not lines:
+        raise CodingExonsFileError(f"{EXONS_FILE} line 1: the file is empty")
+
+    # Last line read of each gene in each build: what the next must follow.
+    last_of_gene: dict[tuple[str, str], tuple[dict[str, str], CodingExon, int]] = {}
+    kept: list[CodingExon] = []
+
+    for line_number, line in enumerate(lines, 1):
+        where = f"{EXONS_FILE} line {line_number}"
+        cells = line.split("\t")
+        if line_number == 1:
+            if tuple(cells) != EXON_COLUMNS:
+                raise CodingExonsFileError(
+                    f"{where}: the columns are {cells}, expected {list(EXON_COLUMNS)}"
+                )
+            continue
+        if not line.strip():
+            continue
+        if len(cells) != len(EXON_COLUMNS):
+            raise CodingExonsFileError(
+                f"{where}: {len(cells)} cells, expected {len(EXON_COLUMNS)}"
+            )
+        row = dict(zip(EXON_COLUMNS, cells))
+
+        if row["build"] not in FORM_BUILDS:
+            raise CodingExonsFileError(
+                f"{where}: build '{row['build']}' is not one of "
+                f"{', '.join(FORM_BUILDS)}"
+            )
+        if row["strand"] not in ("+", "-"):
+            raise CodingExonsFileError(
+                f"{where}: strand '{row['strand']}' is not + or -"
+            )
+        for column in _EXON_NEVER_EMPTY:
+            if not row[column].strip():
+                raise CodingExonsFileError(f"{where}: {column} is empty")
+        number = _exon_number(row["coding_exon"], "coding_exon", where)
+        start = _exon_number(row["start"], "start", where)
+        end = _exon_number(row["end"], "end", where)
+        if start > end:
+            raise CodingExonsFileError(f"{where}: start {start} is above end {end}")
+
+        exon = CodingExon(
+            chrom=_without_chr(row["chrom"]),
+            start=start,
+            end=end,
+            gene=row["gene"],
+            number=number,
+        )
+        gene = (row["build"], row["gene"])
+        before = last_of_gene.get(gene)
+        if before is None:
+            if number != 1:
+                raise CodingExonsFileError(
+                    f"{where}: the first line of {row['gene']} in {row['build']} "
+                    f"is coding exon {number}, not 1"
+                )
+        else:
+            before_row, before_exon, before_line = before
+            for column in ("chrom", "strand", "transcript"):
+                if row[column] != before_row[column]:
+                    raise CodingExonsFileError(
+                        f"{where}: {column} of {row['gene']} is '{row[column]}', "
+                        f"but '{before_row[column]}' on line {before_line}"
+                    )
+            if number != before_exon.number + 1:
+                raise CodingExonsFileError(
+                    f"{where}: coding exon {number} of {row['gene']} follows "
+                    f"coding exon {before_exon.number} on line {before_line}"
+                )
+            after = (
+                start > before_exon.end
+                if row["strand"] == "+"
+                else end < before_exon.start
+            )
+            if not after:
+                raise CodingExonsFileError(
+                    f"{where}: coding exon {number} of {row['gene']} does not lie "
+                    f"after coding exon {before_exon.number} on line {before_line} "
+                    f"in the direction of the transcript"
+                )
+        last_of_gene[gene] = (row, exon, line_number)
+
+        if row["build"] == build:
+            kept.append(exon)
+
+    return CodingExons(build, kept)
+
+
+def load_coding_exons(build: str) -> CodingExons:
+    """Read the coding exons of one genome build from the file shipped beside the database.
+
+    Args:
+        build (str): The build in use, one of ``FORM_BUILDS``.
+
+    Returns:
+        CodingExons: As ``parse_coding_exons``.
+
+    Raises:
+        CodingExonsFileError: As ``parse_coding_exons``.
+    """
+    return parse_coding_exons(load_coding_exons_text(), build)
+
+
 @dataclass(slots=True)
 class MatchResult:
     """One row matched to one definition.
