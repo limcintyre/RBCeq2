@@ -21,7 +21,10 @@ from rbceq2.core_logic.filter_semantics import (
     FILTER_VALUE_SEPARATOR,
     filter_excludes_allele,
 )
-from rbceq2.core_logic.large_variants import untyped_row_can_emit_event
+from rbceq2.core_logic.large_variants import (
+    ReadWindows,
+    untyped_row_can_emit_event,
+)
 from rbceq2.core_logic.utils import BeyondLogicError
 from rbceq2.IO.encoders import VariantEncoderFactory
 
@@ -726,6 +729,7 @@ class VCF:
     weak_reference_loci: dict[str, tuple[int | None, int | None]] = field(
         init=False, default_factory=dict
     )
+    read_windows: ReadWindows | None = None
 
     def __post_init__(self):
         """Handle initialization after data class creation."""
@@ -973,7 +977,9 @@ class VCF:
         """
 
         if isinstance(self.input_vcf, pl.DataFrame):
-            return filter_VCF_to_BG_variants(self.input_vcf, self.unique_variants)
+            return filter_VCF_to_BG_variants(
+                self.input_vcf, self.unique_variants, self.read_windows
+            )
         else:
             return self.input_vcf[0]
 
@@ -1648,7 +1654,9 @@ def find_phased_neighbors(df: pd.DataFrame) -> set[str]:
     return unique_loci_set
 
 
-def filter_VCF_to_BG_variants(df: pl.DataFrame, unique_variants) -> pd.DataFrame:
+def filter_VCF_to_BG_variants(
+    df: pl.DataFrame, unique_variants, read_windows: ReadWindows | None = None
+) -> pd.DataFrame:
     """Filter a VCF represented as a Polars DataFrame to only include specified variants.
 
     This function creates a temporary column 'LOCI' by concatenating the 'CHROM' and
@@ -1656,11 +1664,20 @@ def filter_VCF_to_BG_variants(df: pl.DataFrame, unique_variants) -> pd.DataFrame
     provided unique_variants list, converts the result to a Pandas DataFrame, and
     removes the temporary 'LOCI' column.
 
+    With read_windows it also keeps the position of an ordinary row whose sequences
+    reach --min_size and which starts within the start allowance of a structural
+    definition of 30 bp or more. Such a row is neither at a database position nor
+    long enough for the 50 character test, and without this it never reaches the
+    structural matcher.
+
     Args:
         df (pl.DataFrame): A Polars DataFrame containing VCF file data with columns
             such as "CHROM" and "POS".
         unique_variants (list[str]): A list of unique variant identifiers (e.g.,
             "chr:pos") to filter the DataFrame.
+        read_windows (ReadWindows | None): Where an ordinary row is kept for the
+            structural matcher. None keeps no such row, which is what every caller
+            written before it gets.
 
     Returns:
         pd.DataFrame: A Pandas DataFrame containing only the filtered variants from
@@ -1687,7 +1704,20 @@ def filter_VCF_to_BG_variants(df: pl.DataFrame, unique_variants) -> pd.DataFrame
         pl.col("INFO").str.contains(r"(?:^|;)END(?:=|;|$)").fill_null(False)
     )
     neighbours = find_phased_neighbors(df.filter(~is_block))
-    merged_set = neighbours | unique_variants | large_vars | massive_vars
+    near_definition: set[str] = set()
+    if read_windows is not None:
+        long_enough = df.filter(
+            (df["REF"].str.len_chars() >= read_windows.min_size)
+            | (df["ALT"].str.len_chars() >= read_windows.min_size)
+        )
+        for chrom, pos, ref, alt, locus in long_enough.select(
+            "CHROM", "POS", "REF", "ALT", "LOCI"
+        ).iter_rows():
+            if read_windows.keeps(chrom, int(pos), ref, alt):
+                near_definition.add(locus)
+    merged_set = (
+        neighbours | unique_variants | large_vars | massive_vars | near_definition
+    )
     filtered_df = df.filter(pl.col("LOCI").is_in(merged_set))
     if filtered_df.height == 0:
         pandas_df = df.to_pandas(use_pyarrow_extension_array=False)
@@ -1956,6 +1986,7 @@ def row_is_wanted(
     unique_variants: set[str],
     info: str = ".",
     min_size: int | None = None,
+    read_windows: ReadWindows | None = None,
 ) -> bool:
     """Will filter_VCF_to_BG_variants keep this row? Answered from the raw line.
 
@@ -1976,12 +2007,20 @@ def row_is_wanted(
     of GB in one process before the Pool is even created - so --processes could not affect
     it. With this it parses 1,868.
 
-    The four clauses mirror filter_VCF_to_BG_variants exactly:
+    The five clauses mirror filter_VCF_to_BG_variants exactly:
 
     - at a database locus                      -> its unique_variants set
     - REF or ALT longer than 50 characters     -> its large_vars
     - ALT symbolic, ie '<DEL>'                 -> its massive_vars
     - chr9 and phased                          -> its find_phased_neighbors
+    - ordinary, of --min_size or more, and
+      starting near a structural definition    -> its near_definition
+
+    The fifth applies only with read_windows. It is for the structural matcher, which
+    compares a row with a definition of 30 bp or more when the row starts within the
+    definition's start allowance. A row of 10 to 50 bp written as plain sequence there
+    passes none of the first four, so it was dropped before the matcher could see it.
+    The windows come from the same figures the matcher uses; see ReadWindows.
 
     The last is the awkward one and the reason this is not simply 'is it a database locus'.
     find_phased_neighbors rescues ABO c.261delG by taking the two phased loci either side of
@@ -2000,6 +2039,8 @@ def row_is_wanted(
         info (str): INFO field. Only read when min_size is given.
         min_size (int | None): The run's --min_size. None keeps every row with a
             symbolic ALT, which is what every caller written before it gets.
+        read_windows (ReadWindows | None): Where an ordinary row is kept for the
+            structural matcher. None keeps no such row.
 
     Returns:
         bool: True if the row can still be needed once the frame is parsed.
@@ -2012,7 +2053,7 @@ def row_is_wanted(
     ):
         return True
     if "<" not in alt and ">" not in alt:
-        return False
+        return read_windows is not None and read_windows.keeps(chrom, pos, ref, alt)
     if min_size is None:
         return True
     return not placeholder_row_carries_no_evidence(ref, alt, info, fmt, min_size)
@@ -2024,6 +2065,7 @@ def read_vcf(
     unique_variants: set[str] | None = None,
     ploidy_scan: PloidyScan | None = None,
     min_size: int | None = None,
+    read_windows: ReadWindows | None = None,
 ) -> pl.DataFrame:
     """Stream a VCF, keep only relevant lines, return as Polars DataFrame.
     read a VCF file using polars while preserving the header and sample names.
@@ -2056,6 +2098,10 @@ def read_vcf(
         min_size (int | None): The run's --min_size, passed to row_is_wanted so that
             placeholder rows no reader can use are not parsed. None keeps them all.
             Ignored without unique_variants.
+        read_windows (ReadWindows | None): Passed to row_is_wanted so that an
+            ordinary row starting near a structural definition is kept for the
+            structural matcher. None keeps no such row. Ignored without
+            unique_variants.
 
     Returns:
         pl.DataFrame: DataFrame containing the VCF data."""
@@ -2131,6 +2177,7 @@ def read_vcf(
                 unique_variants,
                 fields[7] if len(fields) > 7 else ".",
                 min_size,
+                read_windows,
             ):
                 continue
             rows.append(line)

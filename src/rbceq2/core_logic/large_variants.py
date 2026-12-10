@@ -2,6 +2,7 @@ from __future__ import annotations
 
 
 import importlib.resources
+from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Iterator, Mapping, Protocol, runtime_checkable
@@ -133,6 +134,28 @@ START_LIMIT_BP = 300  # and never further than this, at any size
 LENGTH_SIZE_DIVISOR = 5  # length within one fifth (0.2 x) of the size
 
 
+def start_allowance(def_length: int) -> int:
+    """Give how far a row's start may lie from a definition's, in bp.
+
+    The one place the figure is worked out, so that the matcher and the read
+    of the file cannot disagree about it. Under 30 bp the position is exact;
+    from 30 bp it is twice the definition's size and never more than 300 bp.
+
+    Args:
+        def_length (int): Absolute length of the definition in bp.
+
+    Returns:
+        int: The largest difference in start that still meets the criteria.
+
+    Example:
+        >>> start_allowance(24), start_allowance(37), start_allowance(59419)
+        (0, 74, 300)
+    """
+    if def_length < EXACT_BELOW_BP:
+        return 0
+    return min(START_SIZE_FACTOR * def_length, START_LIMIT_BP)
+
+
 def meets_matching_criteria(
     def_start: int, def_length: int, row_start: int, row_length: int
 ) -> bool:
@@ -175,9 +198,8 @@ def meets_matching_criteria(
     length_difference = abs(row_length - def_length)
     if def_length < EXACT_BELOW_BP:
         return start_difference == 0 and length_difference == 0
-    start_allowed = min(START_SIZE_FACTOR * def_length, START_LIMIT_BP)
     return (
-        start_difference <= start_allowed
+        start_difference <= start_allowance(def_length)
         and LENGTH_SIZE_DIVISOR * length_difference <= def_length
     )
 
@@ -1153,6 +1175,121 @@ def untyped_row_can_emit_event(ref: str, alt: str, min_size: int) -> bool:
     _, svlen, span = inferred
     size = abs(svlen) if svlen != 0 else span
     return size >= min_size
+
+
+_NOT_ORDINARY = frozenset("<>[]")  # a symbolic allele or a breakend
+
+
+@dataclass(slots=True, frozen=True)
+class ReadWindows:
+    """Where an ordinary row is kept at read for the sake of a definition.
+
+    An ordinary row is one whose ALT is written as sequence: no symbolic
+    allele and no breakend. The read of a file keeps such a row only at a
+    database position or when a sequence is longer than 50 characters, so a
+    row of 10 to 50 bp beside a structural definition never reached the
+    matcher. This holds the positions where it must: within the start
+    allowance of a structural definition of 30 bp or more.
+
+    The windows say where a row may start, and nothing about whether it will
+    be matched; kind and length are the matcher's to decide.
+
+    Attributes:
+        min_size (int): The run's --min_size.
+        bounds (Mapping[str, tuple[tuple[int, ...], tuple[int, ...]]]): Per
+            chromosome, without a 'chr' prefix, the first and last positions
+            of each window, merged where they meet and in ascending order.
+    """
+
+    min_size: int
+    bounds: Mapping[str, tuple[tuple[int, ...], tuple[int, ...]]]
+
+    def keeps(self, chrom: str, pos: int, ref: str, alt: str) -> bool:
+        """Decide whether an ordinary row is kept for the matcher.
+
+        Args:
+            chrom (str): Chromosome, without a 'chr' prefix.
+            pos (int): Position of the row, as the file writes it.
+            ref (str): REF field.
+            alt (str): ALT field, comma-separated when several alleles are
+                listed.
+
+        Returns:
+            bool: True if the row is ordinary, its sequences reach min_size as
+            the structural reader measures them, and it starts in a window.
+
+        Example:
+            >>> windows = read_windows(
+            ...     [SvDef("1", 25300925, "INS", 37, "t", "RHD*08N.01")], 10
+            ... )
+            >>> windows.keeps("1", 25300956, "N", "N" + 35 * "A")
+            True
+            >>> windows.keeps("1", 25300956, "A", "C")
+            False
+            >>> windows.keeps("1", 25301000, "N", "N" + 35 * "A")
+            False
+        """
+        if len(ref) < self.min_size and len(alt) < self.min_size:
+            return False
+        bounds = self.bounds.get(chrom)
+        if bounds is None:
+            return False
+        index = bisect_right(bounds[0], pos) - 1
+        if index < 0 or bounds[1][index] < pos:
+            return False
+        if not _NOT_ORDINARY.isdisjoint(alt):
+            return False
+        return untyped_row_can_emit_event(ref, alt, self.min_size)
+
+
+def read_windows(db_defs: Iterable[SvDef], min_size: int) -> ReadWindows:
+    """Build the windows in which an ordinary row is kept at read.
+
+    One window per structural definition of 30 bp or more, reaching the start
+    allowance of that definition to either side of its position. A definition
+    under 30 bp is matched only by a row at its own position, which the read
+    keeps already, so it has no window.
+
+    Args:
+        db_defs (Iterable[SvDef]): Structural definitions of the database.
+        min_size (int): The run's --min_size.
+
+    Returns:
+        ReadWindows: The windows, merged per chromosome.
+
+    Example:
+        A 37 bp definition is given 74 bp to either side; a 24 bp definition
+        is given nothing.
+
+        >>> windows = read_windows(
+        ...     [
+        ...         SvDef("1", 25300925, "INS", 37, "t", "RHD*08N.01"),
+        ...         SvDef("18", 45730325, "DEL", 24, "t", "JK*01N.09"),
+        ...     ],
+        ...     10,
+        ... )
+        >>> dict(windows.bounds)
+        {'1': ((25300851,), (25300999,))}
+    """
+    spans: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for definition in db_defs:
+        if definition.length < EXACT_BELOW_BP:
+            continue
+        allowed = start_allowance(definition.length)
+        chrom = definition.chrom.removeprefix("chr")
+        spans[chrom].append((definition.pos - allowed, definition.pos + allowed))
+    bounds: dict[str, tuple[tuple[int, ...], tuple[int, ...]]] = {}
+    for chrom, windows in sorted(spans.items()):
+        merged: list[tuple[int, int]] = []
+        for low, high in sorted(windows):
+            if merged and low <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], high))
+            else:
+                merged.append((low, high))
+        bounds[chrom] = (
+            tuple(low for low, _ in merged), tuple(high for _, high in merged)
+        )
+    return ReadWindows(min_size=min_size, bounds=bounds)
 
 
 def _get_svlen_from_info(info: dict[str, str]) -> int:

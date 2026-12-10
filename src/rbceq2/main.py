@@ -59,6 +59,7 @@ from rbceq2.core_logic.large_variants import (
     SvReader,
     load_db_defs,
     load_forms,
+    read_windows,
     SvMatcher,
     select_best_per_vcf,
 )
@@ -247,9 +248,13 @@ def main():
             # Read once, and take the constitutional ploidy evidence on the way past -
             # the read filter is about to discard the rows carrying it. See PloidyScan.
             ploidy_scan = PloidyScan(args.reference_genome)
+            near_definitions = read_windows(
+                load_db_defs(db.df, svtoken_col=args.reference_genome),
+                args.min_size,
+            )
             multi_vcf = read_vcf(
                 str(args.vcf), intervals, db.unique_variants, ploidy_scan,
-                args.min_size,
+                args.min_size, near_definitions,
             )
             haploid_by_sample = {
                 sample: frozenset(chroms)
@@ -257,7 +262,7 @@ def main():
             }
             logger.info("Multi sample VCF passed")
             filtered_multi_vcf = filter_VCF_to_BG_variants(
-                multi_vcf, db.unique_variants
+                multi_vcf, db.unique_variants, near_definitions
             )
             vcfs = split_vcf_to_dfs(filtered_multi_vcf)
             time_str = stamps(start)
@@ -505,11 +510,16 @@ def find_hits(
     haploid_by_sample: dict[str, frozenset[str]] | None = None,
 ) -> pd.DataFrame | None:
     intervals = build_intervals(db.df, args.reference_genome)
+    db_defs = load_db_defs(db.df, svtoken_col=args.reference_genome)
     if isinstance(vcf, Path):
         # One file, so the scan has one entry and read_vcf has named its column 'SAMPLE'.
         ploidy_scan = PloidyScan(args.reference_genome)
+        # An ordinary row starting near a structural definition is kept for the
+        # matcher below; a cohort file had the same done once in main.
+        near_definitions = read_windows(db_defs, args.min_size)
         vcf_filtered_by_500kb_padded_bed = read_vcf(
-            str(vcf), intervals, db.unique_variants, ploidy_scan, args.min_size
+            str(vcf), intervals, db.unique_variants, ploidy_scan, args.min_size,
+            near_definitions,
         )
         vcf = VCF(
             vcf_filtered_by_500kb_padded_bed,
@@ -519,6 +529,7 @@ def find_hits(
             args.reference_genome,
             ploidy_scan.for_sample("SAMPLE"),
             no_filter=args.no_filter,
+            read_windows=near_definitions,
         )
     else:
         # Split out of a cohort, so the scan was done once in main over the whole file.
@@ -534,7 +545,6 @@ def find_hits(
     reader = SvReader(df=vcf.df, min_size=args.min_size)
     events = list(reader.events())
 
-    db_defs = load_db_defs(db.df, svtoken_col=args.reference_genome)
     matcher = SvMatcher(forms=load_forms(db_defs, args.reference_genome))
     matches = matcher.match(db_defs, events)
     best = select_best_per_vcf(matches)
