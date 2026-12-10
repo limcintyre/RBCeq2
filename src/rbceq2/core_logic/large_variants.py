@@ -1292,6 +1292,240 @@ def read_windows(db_defs: Iterable[SvDef], min_size: int) -> ReadWindows:
     return ReadWindows(min_size=min_size, bounds=bounds)
 
 
+# ---- junctions: what a breakend row states ----
+
+KEEPS_LEFT = "left"  # the sequence up to and including the position is joined
+KEEPS_RIGHT = "right"  # the sequence from the position onward is joined
+
+_BRACKET_ALT = re.compile(
+    r"^(?P<lead>[^\[\]<>,]*)(?P<bracket>[\[\]])(?P<mate>[^\[\]<>,]+)"
+    r"(?P=bracket)(?P<trail>[^\[\]<>,]*)$"
+)
+_MATE_KEYS = ("MATEID", "MATE_ID", "MATE")
+
+
+@dataclass(slots=True, frozen=True, order=True)
+class JunctionEnd:
+    """One end of a junction: a position and the side of it that is joined.
+
+    Attributes:
+        chrom (str): Chromosome name (no 'chr' prefix).
+        pos (int): 1-based position, as the row writes it.
+        side (str): KEEPS_LEFT when the sequence up to the position is joined,
+            KEEPS_RIGHT when the sequence from the position onward is.
+    """
+
+    chrom: str
+    pos: int
+    side: str
+
+
+def breakend_junction_ends(
+    chrom: str, pos: int, alt: str
+) -> tuple[JunctionEnd, JunctionEnd] | None:
+    """Read the junction a breakend row states from its own POS and ALT.
+
+    The ALT of a breakend row has one of four bracket forms, where t stands
+    for the row's own bases and p for the other position:
+
+    - t[p[  the sequence right of p is joined after t
+    - t]p]  the sequence left of p, reversed, is joined after t
+    - ]p]t  the sequence left of p is joined before t
+    - [p[t  the sequence right of p, reversed, is joined before t
+
+    So the row's own end keeps its left when t comes first and its right when
+    t comes last, and the other end keeps its right for '[' and its left for
+    ']'. Nothing else is read: the row is taken as written.
+
+    Args:
+        chrom (str): The row's chromosome, with or without 'chr'.
+        pos (int): The row's POS.
+        alt (str): The row's ALT.
+
+    Returns:
+        tuple[JunctionEnd, JunctionEnd] | None: The row's own end and the other
+        end; None when the ALT is not one bracket-form allele naming a position.
+
+    Example:
+        >>> own, other = breakend_junction_ends("chr1", 25293909, "N]chr1:25399455]")
+        >>> (own.pos, own.side), (other.pos, other.side)
+        ((25293909, 'left'), (25399455, 'left'))
+        >>> own, other = breakend_junction_ends("1", 25309851, "[chr1:25382768[N")
+        >>> (own.pos, own.side), (other.pos, other.side)
+        ((25309851, 'right'), (25382768, 'right'))
+        >>> breakend_junction_ends("1", 25265844, "<DEL>") is None
+        True
+    """
+    found = _BRACKET_ALT.match(alt)
+    if found is None:
+        return None
+    lead, trail = found["lead"], found["trail"]
+    if bool(lead) == bool(trail):
+        return None
+    mate_chrom, _, mate_pos = found["mate"].rpartition(":")
+    if not mate_chrom or not mate_pos.isdigit():
+        return None
+    own = JunctionEnd(
+        _without_chr(chrom), int(pos), KEEPS_LEFT if lead else KEEPS_RIGHT
+    )
+    other = JunctionEnd(
+        _without_chr(mate_chrom),
+        int(mate_pos),
+        KEEPS_RIGHT if found["bracket"] == "[" else KEEPS_LEFT,
+    )
+    return own, other
+
+
+def _without_chr(chrom: str) -> str:
+    """Give a chromosome name without a leading 'chr'."""
+    chrom = str(chrom)
+    return chrom[3:] if chrom.startswith("chr") else chrom
+
+
+@dataclass(slots=True, frozen=True)
+class Junction:
+    """Two positions joined, as one breakend row or its two mate rows state it.
+
+    One row states a junction whole: its own position, the other position and
+    the side of each that is joined. The mate row states the same junction from
+    the other end, so the two rows are one junction, not two. A junction is not
+    a deletion or a duplication, whatever its sides; it is matched to nothing
+    by SvMatcher.
+
+    Attributes:
+        first (JunctionEnd): The lower end, by chromosome name then position.
+        second (JunctionEnd): The other end.
+        rows (tuple[SvEvent, ...]): The row, or the two mate rows, in file
+            order. Each keeps its own genotype and FILTER; none is chosen here.
+            With two rows each end is the one its own row writes.
+        event_ids (tuple[str, ...]): The EVENT ids the rows carry, in file
+            order. The caller's grouping, carried as written; it decides nothing.
+    """
+
+    first: JunctionEnd
+    second: JunctionEnd
+    rows: tuple[SvEvent, ...]
+    event_ids: tuple[str, ...] = ()
+
+    @property
+    def ends(self) -> tuple[JunctionEnd, JunctionEnd]:
+        """Both ends, lower first."""
+        return (self.first, self.second)
+
+
+def _named_mate(event: SvEvent) -> str:
+    """Give the ID a breakend row names as its mate, or '' when it names none."""
+    for key in _MATE_KEYS:
+        named = event.info.get(key, "")
+        if named and named != ".":
+            return named.split(",")[0]
+    return ""
+
+
+def _stated_homology(event: SvEvent) -> int:
+    """Give the length of identical sequence a row states at its junction, or 0."""
+    stated = event.info.get("HOMLEN", "").split(",")[0]
+    return int(stated) if stated.isdigit() else 0
+
+
+def _junction(ends: Iterable[JunctionEnd], rows: tuple[SvEvent, ...]) -> Junction:
+    """Build a junction with its ends in order and its rows' EVENT ids."""
+    first, second = sorted(ends)
+    event_ids: list[str] = []
+    for row in rows:
+        event_id = row.info.get("EVENT", "")
+        if event_id and event_id != "." and event_id not in event_ids:
+            event_ids.append(event_id)
+    return Junction(first, second, rows, tuple(event_ids))
+
+
+def junctions_of_rows(rows: Iterable[SvEvent]) -> list[Junction]:
+    """Read breakend rows as junctions, the two rows of a mate pair as one.
+
+    - A row states one junction, read by breakend_junction_ends.
+    - Two rows are one junction when one names the other as its mate and the
+      two state the same junction: the sides match, and each row's position
+      is where the other points or away from it by exactly the homology
+      length both rows state (HOMLEN). The join of such a junction can be
+      written anywhere in the identical stretch, and each row writes its own
+      end of it.
+    - Two rows that name no mate are one junction when each states the
+      other's position with the matching sides.
+    - Named mates that state different junctions are two junctions.
+    - A row whose mate is not among the rows is a junction on its own.
+    - Rows that are not breakend rows are passed over.
+
+    Rows are taken in the order given and a row is used once, so the result
+    does not depend on anything but the rows and their order.
+
+    Args:
+        rows (Iterable[SvEvent]): Rows as SvReader types them.
+
+    Returns:
+        list[Junction]: One junction per row or mate pair, in the order of each
+        junction's first row.
+    """
+    stated: list[tuple[SvEvent, JunctionEnd, JunctionEnd]] = []
+    for row in rows:
+        ends = breakend_junction_ends(row.chrom, row.pos, row.alt)
+        if ends is not None:
+            stated.append((row, *ends))
+
+    by_id: dict[str, list[int]] = defaultdict(list)
+    for index, (row, _, _) in enumerate(stated):
+        if row.id and row.id != ".":
+            by_id[row.id].append(index)
+
+    partner_of: dict[int, int] = {}
+
+    def join(index: int, other: int) -> None:
+        partner_of[index] = other
+        partner_of[other] = index
+
+    def reciprocal(index: int, other: int, apart: int = 0) -> bool:
+        _, own, far = stated[index]
+        _, other_own, other_far = stated[other]
+        return (
+            (own.chrom, own.side) == (other_far.chrom, other_far.side)
+            and (far.chrom, far.side) == (other_own.chrom, other_own.side)
+            and abs(own.pos - other_far.pos) == apart
+            and abs(far.pos - other_own.pos) == apart
+        )
+
+    for index, (row, _, _) in enumerate(stated):
+        if index in partner_of:
+            continue
+        named = by_id.get(_named_mate(row), [])
+        if len(named) == 1 and named[0] != index and named[0] not in partner_of:
+            other = named[0]
+            homology = _stated_homology(row)
+            if reciprocal(index, other) or (
+                homology > 0
+                and homology == _stated_homology(stated[other][0])
+                and reciprocal(index, other, homology)
+            ):
+                join(index, other)
+
+    unnamed: dict[tuple[JunctionEnd, JunctionEnd], list[int]] = defaultdict(list)
+    for index, (row, own, far) in enumerate(stated):
+        if index in partner_of or _named_mate(row):
+            continue
+        waiting = unnamed.get((far, own), [])
+        if waiting:
+            join(waiting.pop(0), index)
+        else:
+            unnamed[(own, far)].append(index)
+
+    found: list[Junction] = []
+    for index, (row, own, far) in enumerate(stated):
+        other = partner_of.get(index)
+        if other is None:
+            found.append(_junction((own, far), (row,)))
+        elif other > index:
+            found.append(_junction((own, stated[other][1]), (row, stated[other][0])))
+    return found
+
+
 def _get_svlen_from_info(info: dict[str, str]) -> int:
     """Extract SVLEN from INFO dict, handling multi-allelic and missing cases.
 
@@ -1335,6 +1569,15 @@ class SvReader:
     df: pd.DataFrame
     min_size: int = 10
 
+    def junctions(self) -> list[Junction]:
+        """Read the breakend rows of the VCF DataFrame as junctions.
+
+        Returns:
+            list[Junction]: One junction per breakend row or mate pair; see
+            junctions_of_rows. Nothing is matched to a junction here.
+        """
+        return junctions_of_rows(self._typed_rows())
+
     def events(self) -> Iterator[SvEvent]:
         """Iterate over structural variant events in the VCF DataFrame.
 
@@ -1348,6 +1591,28 @@ class SvReader:
         """
         bnd_cache: dict[str, SvEvent] = {}
 
+        for event in self._typed_rows():
+            if event.svtype == "BND":
+                mate_id = event.info.get("MATEID") or event.info.get("MATE") or ""
+                if mate_id:
+                    if mate_id in bnd_cache:
+                        yield bnd_cache.pop(mate_id)
+                        yield event
+                    else:
+                        bnd_cache[event.id] = event
+                else:
+                    yield event
+            else:
+                if event.size >= self.min_size:
+                    yield event
+
+    def _typed_rows(self) -> Iterator[SvEvent]:
+        """Give every row that has a structural type, before any is held back.
+
+        Yields:
+            SvEvent: One per row typed from INFO, from its sequences or from a
+            symbolic ALT, whatever its size.
+        """
         for row in self.df.itertuples(index=True, name="Row"):
             chrom = str(row.CHROM)
             if chrom.startswith("chr"):
@@ -1401,19 +1666,7 @@ class SvReader:
                 filter_value=str(getattr(row, "FILTER", ".")),
             )
 
-            if svtype == "BND":
-                mate_id = info.get("MATEID") or info.get("MATE") or ""
-                if mate_id:
-                    if mate_id in bnd_cache:
-                        yield bnd_cache.pop(mate_id)
-                        yield event
-                    else:
-                        bnd_cache[event.id] = event
-                else:
-                    yield event
-            else:
-                if event.size >= self.min_size:
-                    yield event
+            yield event
 
 
 def select_best_per_vcf(matches: Iterable[MatchResult]) -> list[MatchResult]:
