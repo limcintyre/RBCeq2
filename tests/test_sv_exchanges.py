@@ -8,12 +8,14 @@ EVENT id, the sample value to the genotype and the row ids shortened.
 
 What each sample holds was ruled by the maintainer (worked example 9 and the
 assembly rulings of 14 December 2026). The first classes assemble exchanges;
-the last ones match them to the pairs of definitions that state them.
+the next match them to the pairs of definitions that state them; the last
+enter a matched exchange as the sample's variants.
 """
 
 import unittest
 
 import pandas as pd
+from loguru import logger
 
 from rbceq2.core_logic.large_variants import (
     EXCHANGE_MARGIN_BP,
@@ -30,8 +32,10 @@ from rbceq2.core_logic.large_variants import (
     SvMatcher,
     SvReader,
     assemble_exchanges,
+    describe_join,
     exchange_defs,
     exchange_of_joins,
+    exchanges_of_file,
     facing_genes,
     fits_exchange_forms,
     joins_between,
@@ -40,8 +44,14 @@ from rbceq2.core_logic.large_variants import (
     load_forms,
     rows_of_exchange,
 )
-from rbceq2.core_logic.utils import BeyondLogicError
-from rbceq2.db.db import prepare_db
+from rbceq2.core_logic.utils import (
+    BeyondLogicError,
+    Zygosity,
+    collapse_variant,
+    sub_alleles_relationships,
+)
+from rbceq2.db.db import Db, build_antigen_map_for_checks, prepare_db
+from rbceq2.main import enter_exchange, find_hits, parse_args
 
 COLUMNS = [
     "CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT", "SAMPLE",
@@ -816,6 +826,238 @@ class TestTheGenotypeOfAMatchedExchange(Assembled):
         with self.assertRaises(BeyondLogicError) as caught:
             self.matched(HG02283 + second)
         self.assertIn("two_exchanges_for_one_pair", str(caught.exception))
+
+
+class TestTheExchangesOfAFile(Assembled):
+    def found(self, rows):
+        (found,) = exchanges_of_file(self.matcher, self.defs, junctions(rows))
+        return found
+
+    def test_hg02283_one_exchange_and_its_match(self):
+        found = self.found(HG02283_PHASED)
+        self.assertEqual((found.genes.lower, found.genes.upper), ("RHD", "RHCE"))
+        (exchange,) = found.assembly.exchanges
+        (match,) = found.matches
+        self.assertIs(found.match_of(exchange), match)
+        self.assertEqual(match.pair.tokens, SIXTEEN_KB_PAIR)
+        self.assertEqual(exchange.paired_by, PAIRED_AS_OBSERVED)
+
+    def test_hg01883_the_second_exchange_and_three_joins_have_no_match(self):
+        found = self.found(HG01883)
+        self.assertEqual(
+            [found.match_of(e) is not None for e in found.assembly.exchanges],
+            [True, False],
+        )
+        self.assertEqual(len(found.assembly.unpaired), 3)
+
+    def test_a_file_with_no_junction_between_the_genes_states_nothing(self):
+        found = self.found([])
+        self.assertEqual((found.assembly.exchanges, found.matches), ((), ()))
+
+    def test_a_join_is_written_with_its_positions_side_and_ids(self):
+        shared = self.found(NA18612).assembly.exchanges[0].keeps_left
+        self.assertEqual(
+            describe_join(shared), "1:25287801-1:25405618(keeps=left,EVENT=EVENT_1)"
+        )
+        two_ids = self.found(HG01883).assembly.exchanges[0].keeps_left
+        self.assertEqual(
+            describe_join(two_ids),
+            "1:25293867-1:25399705(keeps=left,EVENT=EVENT_4&EVENT_5)",
+        )
+
+
+class TestAnExchangeEntersTheVariantTable(Assembled):
+    """Both tokens of the pair, or neither (assembly ruling 9)."""
+
+    SOURCES = ("1:25293924_junctions_25309851", "1:25382590_junctions_25399441")
+
+    def hg02283(self):
+        (match,) = self.matched(HG02283_PHASED)
+        return match
+
+    def test_both_tokens_get_the_one_genotype_phase_set_and_filter(self):
+        variants, filters, var_map = {"1:25317062_T_C": {"GT": "0/1"}}, {}, {}
+        enter_exchange(self.hg02283(), variants, filters, var_map)
+        for token, source in zip(SIXTEEN_KB_PAIR, self.SOURCES):
+            with self.subTest(token=token):
+                self.assertEqual(variants[token], {"GT": "0|1", "PS": "25112958"})
+                self.assertEqual(filters[token], "PASS")
+                self.assertEqual(var_map[token], source)
+                # The debug record writes a source through collapse_variant.
+                self.assertEqual(collapse_variant(source), source)
+        self.assertEqual(variants["1:25317062_T_C"], {"GT": "0/1"})
+
+    def test_hg02144_both_tokens_carry_the_filter_of_its_rows(self):
+        (match,) = self.matched(HG02144)
+        variants, filters, var_map = {}, {}, {}
+        enter_exchange(match, variants, filters, var_map)
+        self.assertEqual(sorted(variants), sorted(HG02144_PAIR))
+        self.assertEqual(set(filters.values()), {"LowSupport"})
+        self.assertEqual(
+            {tuple(v.items()) for v in variants.values()},
+            {(("GT", "0/1"), ("PS", "."))},
+        )
+
+    def a_row_for_the_deletion(self, genotype, filter_value):
+        """A made-up single row already selected for the deletion's token."""
+        token = SIXTEEN_KB_PAIR[0]
+        return (
+            {token: {"GT": genotype, "PS": "7", "DP": "30"}},
+            {token: filter_value},
+            {token: "1:25293950-25309900:DEL"},
+        )
+
+    def test_a_row_that_states_the_same_gives_way_to_the_exchange(self):
+        variants, filters, var_map = self.a_row_for_the_deletion("1|0", "PASS")
+        enter_exchange(self.hg02283(), variants, filters, var_map)
+        for token, source in zip(SIXTEEN_KB_PAIR, self.SOURCES):
+            with self.subTest(token=token):
+                self.assertEqual(variants[token], {"GT": "0|1", "PS": "25112958"})
+                self.assertEqual(var_map[token], source)
+
+    def test_a_row_that_states_otherwise_is_refused_and_nothing_is_entered(self):
+        for genotype, filter_value in (("1/1", "PASS"), ("0/1", "LowSupport")):
+            with self.subTest(genotype=genotype, filter_value=filter_value):
+                variants, filters, var_map = self.a_row_for_the_deletion(
+                    genotype, filter_value
+                )
+                with self.assertRaises(BeyondLogicError) as caught:
+                    enter_exchange(self.hg02283(), variants, filters, var_map)
+                said = str(caught.exception)
+                self.assertIn("row_and_exchange_for_one_token", said)
+                self.assertIn("1:25300945_DEL_5784", said)
+                self.assertNotIn(SIXTEEN_KB_PAIR[1], variants)
+                self.assertEqual(variants[SIXTEEN_KB_PAIR[0]]["DP"], "30")
+                self.assertEqual(var_map[SIXTEEN_KB_PAIR[0]], "1:25293950-25309900:DEL")
+
+
+class TestACarrierThroughTheProgram(unittest.TestCase):
+    """The rows of named carriers through find_hits, as one sample each.
+
+    Besides its breakend rows each sample is given the one ordinary row every
+    RHD allele here requires (25317062 T>C, homozygous), so that the two tokens
+    are what decides the result.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.db = Db(ref="GRCh38", df=prepare_db())
+        kn = {"KN": [a for a in cls.db.make_alleles() if a.blood_group == "KN"]}
+        relationships, bg_type = sub_alleles_relationships(kn, "KN")
+        cls.relationships = {bg_type: relationships}
+        cls.ant_mapping = build_antigen_map_for_checks(cls.db.df)
+
+    def run_rows(self, rows, *flags):
+        table = []
+        for pos, row_id, alt, filter_value, mate, event, genotype in rows:
+            info = "SVTYPE=BND"
+            if mate:
+                info += f";MATEID={mate}"
+            if event:
+                info += f";EVENT={event}"
+            fmt = "GT:PS" if ":" in genotype else "GT"
+            table.append(
+                ["chr1", str(pos), row_id, "N", alt, "30", filter_value, info, fmt,
+                 genotype]
+            )
+        table.append(["chr1", "25317062", ".", "T", "C", "50", "PASS", ".", "GT", "1/1"])
+        lines = []
+        sink = logger.add(lines.append, level="DEBUG", format="{message}")
+        try:
+            result = find_hits(
+                self.db, (pd.DataFrame(table, columns=COLUMNS), "named_sample"),
+                args=parse_args(["--reference_genome", "GRCh38", "--RH", *flags]),
+                allele_relationships=self.relationships, excluded=[],
+                ant_mapping=self.ant_mapping,
+            )
+        finally:
+            logger.remove(sink)
+        _, genotypes, _, _, groups, _ = result
+        return genotypes, groups, [str(line).strip() for line in lines]
+
+    def test_hg02283_both_tokens_enter_and_the_allele_is_built(self):
+        genotypes, groups, lines = self.run_rows(HG02283_PHASED)
+        self.assertEqual(genotypes["RHD"], "RHD*01/RHD*01N.07")
+        self.assertEqual(genotypes["RHCE"], "RHCE*01.01/RHCE*01.01")
+        pool = groups["RHD"].variant_pool
+        for token in SIXTEEN_KB_PAIR:
+            with self.subTest(token=token):
+                self.assertEqual(pool[token], Zygosity.HET)
+        (selected,) = [line for line in lines if "Selected SV evidence" in line]
+        self.assertTrue(
+            selected.startswith(
+                "Selected SV evidence: sample=named_sample "
+                "database=1:25300945_DEL_5784+1:25385710_INS_6431 "
+                "source=junctions 1:25293924-1:25399441 and 1:25309851-1:25382590 "
+                "paired_by=observed GT=0|1 PS=25112958 FILTER=PASS "
+                "matched_by=form(sv_forms.tsv:"
+            ),
+            selected,
+        )
+
+    def test_hg02283_phase_reaches_the_pool_when_asked_for(self):
+        _, groups, _ = self.run_rows(HG02283_PHASED, "--phased")
+        bg = groups["RHD"]
+        for token in SIXTEEN_KB_PAIR:
+            with self.subTest(token=token):
+                self.assertEqual(bg.variant_pool_phase[token], "0|1")
+                self.assertEqual(bg.variant_pool_phase_set[token], "25112958")
+
+    def test_hg02144_rows_not_pass_set_the_allele_aside(self):
+        genotypes, groups, lines = self.run_rows(HG02144)
+        self.assertEqual(genotypes["RHD"], "RHD*01/RHD*01")
+        set_aside = groups["RHD"].filtered_out["FILTER_not_PASS"]
+        self.assertEqual([allele.genotype for allele in set_aside], ["RHD*01EL.44"])
+        self.assertTrue(
+            any(
+                "database=1:25300943_DEL_21017+1:25370466_INS_21675" in line
+                and "paired_by=no_choice GT=0/1 PS=. FILTER=LowSupport "
+                "matched_by=best_guess_exons(RHD:4-9<RHCE:4-9)" in line
+                for line in lines
+            )
+        )
+
+    def test_hg02144_is_named_when_filter_is_not_applied(self):
+        genotypes, groups, _ = self.run_rows(HG02144, "--no_filter")
+        self.assertEqual(genotypes["RHD"], "RHD*01/RHD*01EL.44")
+        for token in HG02144_PAIR:
+            with self.subTest(token=token):
+                self.assertEqual(groups["RHD"].variant_pool[token], Zygosity.HET)
+
+    def test_hg01883_every_exchange_and_unpaired_junction_is_recorded(self):
+        genotypes, _, lines = self.run_rows(HG01883)
+        self.assertEqual(genotypes["RHD"], "RHD*01/RHD*01N.07")
+        self.assertIn(
+            "SV exchange matched to no definition: sample=named_sample "
+            "receives=RHD replaced=1:25318738-25324687 gives=RHCE "
+            "given=1:25367672-25373696 exons=RHD:9<RHCE:9 "
+            "source=junctions 1:25318737-1:25373696 and 1:25324688-1:25367672 "
+            "paired_by=same_id",
+            lines,
+        )
+        unpaired = [line for line in lines if "SV junction paired with none" in line]
+        self.assertEqual(len(unpaired), 3)
+        self.assertEqual(
+            unpaired[0],
+            "SV junction paired with none: sample=named_sample "
+            "junction=1:25289699-1:25403877(keeps=left,EVENT=EVENT_4) "
+            "possible_partners=1:25309659-1:25382862(keeps=right,EVENT=EVENT_5);"
+            "1:25324688-1:25367672(keeps=right,EVENT=EVENT_8)",
+        )
+
+    def test_a_sample_with_one_junction_of_the_conversion_is_unchanged(self):
+        genotypes, groups, lines = self.run_rows(NA19137)
+        self.assertEqual(genotypes["RHD"], "RHD*01/RHD*01")
+        self.assertEqual(list(groups["RHD"].variant_pool), ["1:25317062_T_C"])
+        self.assertFalse(any("Selected SV evidence" in line for line in lines))
+        self.assertEqual(
+            sum("SV junction paired with none" in line for line in lines), 3
+        )
+
+    def test_rows_that_disagree_on_copies_stop_the_sample(self):
+        with self.assertRaises(BeyondLogicError) as caught:
+            self.run_rows(with_row(HG02283, 1, genotype="1/1"))
+        self.assertIn("rows_disagree_on_genotype", str(caught.exception))
 
 
 if __name__ == "__main__":

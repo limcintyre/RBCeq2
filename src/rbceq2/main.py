@@ -27,7 +27,12 @@ from rbceq2.core_logic.constants import (
     UNDETERMINED_SLOT,
     VERSION,
 )
-from rbceq2.core_logic.utils import Zygosity, compose, get_allele_relationships
+from rbceq2.core_logic.utils import (
+    BeyondLogicError,
+    Zygosity,
+    compose,
+    get_allele_relationships,
+)
 from rbceq2.db.db import (
     Db,
     prepare_db,
@@ -56,7 +61,11 @@ from rbceq2.IO.vcf import (
 )
 
 from rbceq2.core_logic.large_variants import (
+    ExchangeMatch,
     SvReader,
+    describe_exons,
+    describe_join,
+    exchanges_of_file,
     load_coding_exons,
     load_db_defs,
     load_forms,
@@ -502,6 +511,61 @@ def format_called_phenotypes(
     return " | ".join(phenotypes)
 
 
+def enter_exchange(
+    match: ExchangeMatch,
+    variants: dict[str, dict[str, str]],
+    selected_sv_filters: dict[str, str],
+    var_map: dict[str, str],
+) -> None:
+    """Enter both tokens of a matched exchange as the sample's variants.
+
+    Both tokens get the exchange's one genotype, phase set and FILTER. Each
+    gets as its source the two junction positions of its own stretch
+    (``ExchangeMatch.variants``). Either both are entered or neither.
+
+    A token of the pair may already hold a single row that was matched to it.
+    Where that row calls the same alleles and carries the same FILTER values
+    as the exchange, the exchange takes the token. Where it does not, the file
+    states two different things for one token and the sample is refused.
+
+    Args:
+        match (ExchangeMatch): The matched exchange.
+        variants (dict[str, dict[str, str]]): The sample's variants by token,
+            each with its sample fields. Changed in place.
+        selected_sv_filters (dict[str, str]): FILTER of the selected
+            structural evidence by token. Changed in place.
+        var_map (dict[str, str]): Source of the selected structural evidence
+            by token. Changed in place.
+
+    Raises:
+        BeyondLogicError: A single row selected for a token of the pair
+            states other alleles or FILTER values than the exchange.
+    """
+
+    def alleles(genotype: str) -> list[str]:
+        return sorted(genotype.replace("|", "/").split("/"))
+
+    for token in match.pair.tokens:
+        if token not in var_map:
+            continue
+        row_genotype = variants[token].get("GT", ".")
+        row_filter = selected_sv_filters.get(token, ".")
+        if alleles(row_genotype) != alleles(match.genotype) or set(
+            row_filter.split(";")
+        ) != set(match.filter_value.split(";")):
+            raise BeyondLogicError(
+                f"A row and an exchange are both matched to {token} and state "
+                f"different evidence: row {var_map[token]} GT={row_genotype} "
+                f"FILTER={row_filter}; exchange {match.source} "
+                f"GT={match.genotype} FILTER={match.filter_value}",
+                raised_by="enter_exchange/row_and_exchange_for_one_token",
+            )
+    for token, source in zip(match.pair.tokens, match.variants):
+        variants[token] = {"GT": match.genotype, "PS": match.phase_set}
+        selected_sv_filters[token] = match.filter_value
+        var_map[token] = source
+
+
 def find_hits(
     db: Db,
     vcf: tuple[pd.DataFrame, str] | Path,
@@ -574,6 +638,43 @@ def find_hits(
                 f"SVLEN={match.vcf.svlen} GT={metrics.get('GT', '.')} "
                 f"PS={metrics['PS']} FILTER={match.vcf.filter_value} "
                 f"matched_by={match.matched_by}"
+            )
+
+    # Exchanges between two facing genes, assembled from the file's junctions.
+    # Every exchange built and every join left unpaired is written to the
+    # debug record, matched or not.
+    for found in exchanges_of_file(matcher, db_defs, reader.junctions()):
+        for exchange in found.assembly.exchanges:
+            exchange_match = found.match_of(exchange)
+            if exchange_match is None:
+                logger.debug(
+                    f"SV exchange matched to no definition: sample={vcf.sample} "
+                    f"receives={exchange.receives} "
+                    f"replaced={exchange.chrom}:{exchange.replaced[0]}-"
+                    f"{exchange.replaced[1]} gives={exchange.gives} "
+                    f"given={exchange.chrom}:{exchange.given[0]}-"
+                    f"{exchange.given[1]} exons="
+                    f"{describe_exons(matcher.exons.touched(exchange.chrom, *exchange.replaced)) or 'none'}"
+                    f"<{describe_exons(matcher.exons.touched(exchange.chrom, *exchange.given)) or 'none'} "
+                    f"source=junctions {exchange.source} "
+                    f"paired_by={exchange.paired_by}"
+                )
+                continue
+            enter_exchange(exchange_match, vcf.variants, selected_sv_filters, var_map)
+            logger.debug(
+                f"Selected SV evidence: sample={vcf.sample} "
+                f"database={'+'.join(exchange_match.pair.tokens)} "
+                f"source=junctions {exchange_match.source} "
+                f"paired_by={exchange.paired_by} GT={exchange_match.genotype} "
+                f"PS={exchange_match.phase_set} "
+                f"FILTER={exchange_match.filter_value} "
+                f"matched_by={exchange_match.matched_by}"
+            )
+        for join, could in found.assembly.unpaired:
+            logger.debug(
+                f"SV junction paired with none: sample={vcf.sample} "
+                f"junction={describe_join(join)} possible_partners="
+                f"{';'.join(describe_join(other) for other in could) or 'none'}"
             )
 
     no_data_loci = dp.explicit_no_data_loci(vcf)

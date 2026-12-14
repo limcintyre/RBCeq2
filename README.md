@@ -117,6 +117,23 @@ or duplication row that holds exactly the coding exons the definition holds
 record marks such a match `best_guess_exons`. A definition with a recorded form is
 matched from its position and its forms alone.
 
+An exchange between RHD and RHCE, where a stretch of one gene is replaced by the
+facing stretch of the other, is written by a file as breakend rows and not as a row
+of its own. The junctions those rows state between the two genes are assembled into
+exchanges of two junctions each: one where the receiving gene stops and one where it
+resumes. Junctions that fit a recorded exchange (two `BND` lines of
+`resources/sv_forms.tsv`, one for each token) are paired first, then junctions that
+share an `EVENT` id, then junctions that have one possible partner each. Junctions
+are never paired by distance, and a junction with a choice of partners is paired
+with none. An exchange is matched to the pair of definitions that states it: through
+the recorded lines where the pair has them, otherwise by a best guess, the coding
+exons replaced and the coding exons given, with no test of length. Both tokens of
+the pair are then entered with one genotype, or neither is. Rows that call different
+alleles are refused; the phase is kept only where every row of the exchange is
+phased alike in one phase set; and the FILTER is `PASS` only when every row is. With
+`--debug`, every exchange built and every junction left unpaired is recorded, matched
+or not.
+
 ### FILTER and missing data
 
 By default, `PASS` and absent filtering (`.` or empty) do not exclude an allele.

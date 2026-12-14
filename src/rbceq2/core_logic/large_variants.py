@@ -2926,6 +2926,23 @@ class ExchangeMatch:
         """The two joins of the exchange, for the debug record."""
         return self.exchange.source
 
+    @property
+    def variants(self) -> tuple[str, str]:
+        """The source of each token, in the form the variant table writes.
+
+        Returns:
+            tuple[str, str]: For the deletion, the two positions the stretch
+            replaced lies between; for the insertion, the first and last
+            position of the stretch given. Each is written as
+            ``<chrom>:<position>_junctions_<position>``.
+        """
+        exchange = self.exchange
+        return (
+            f"{exchange.chrom}:{exchange.replaced_start}_junctions_"
+            f"{exchange.replaced_end}",
+            f"{exchange.chrom}:{exchange.given_start}_junctions_{exchange.given_end}",
+        )
+
 
 def rows_of_exchange(exchange: Exchange) -> tuple[SvEvent, ...]:
     """Give every row of an exchange's junctions, each once, in file order."""
@@ -3011,6 +3028,98 @@ def filter_of_rows(rows: Iterable[SvEvent]) -> str:
     }
     others = sorted(values - {"PASS"})
     return ";".join(others) if others else "PASS"
+
+
+# The pairs of genes between which exchanges are assembled: two genes of one
+# chromosome that lie on opposite strands (facing_genes).
+FACING_GENE_PAIRS = (("RHD", "RHCE"),)
+
+
+@dataclass(slots=True, frozen=True)
+class ExchangesOfFile:
+    """What one file states between two facing genes, and what it was matched to.
+
+    Attributes:
+        genes (FacingGenes): The two genes.
+        assembly (ExchangeAssembly): The exchanges built from the file's
+            junctions and the joins left unpaired.
+        matches (tuple[ExchangeMatch, ...]): The exchanges matched to a pair
+            of definitions.
+    """
+
+    genes: FacingGenes
+    assembly: ExchangeAssembly
+    matches: tuple[ExchangeMatch, ...]
+
+    def match_of(self, exchange: Exchange) -> ExchangeMatch | None:
+        """Give the match of one of the assembly's exchanges, if it has one."""
+        for match in self.matches:
+            if match.exchange is exchange:
+                return match
+        return None
+
+
+def exchanges_of_file(
+    matcher: SvMatcher,
+    db_defs: Iterable[SvDef],
+    junctions: Iterable[Junction],
+    gene_pairs: Iterable[tuple[str, str]] = FACING_GENE_PAIRS,
+) -> list[ExchangesOfFile]:
+    """Assemble a file's junctions into exchanges and match them, per gene pair.
+
+    For each pair of facing genes: the pairs of definitions are read
+    (``exchange_defs``), the junctions assembled with the recorded forms of
+    those pairs paired first (``assemble_exchanges``), and the exchanges
+    matched (``SvMatcher.match_exchanges``).
+
+    Args:
+        matcher (SvMatcher): The matcher of the build in use.
+        db_defs (Iterable[SvDef]): Definitions of the build in use.
+        junctions (Iterable[Junction]): The file's junctions, as
+            ``SvReader.junctions`` gives them.
+        gene_pairs (Iterable[tuple[str, str]]): The pairs of facing genes.
+
+    Returns:
+        list[ExchangesOfFile]: One entry per pair of genes, in the order given.
+
+    Raises:
+        BeyondLogicError: As ``SvMatcher.match_exchanges``.
+        SvFormsFileError: As ``SvMatcher.exchange_forms``.
+        ValueError: As ``facing_genes``.
+    """
+    definitions, held = list(db_defs), list(junctions)
+    found: list[ExchangesOfFile] = []
+    for gene_a, gene_b in gene_pairs:
+        genes = facing_genes(matcher.exons, gene_a, gene_b)
+        pairs = exchange_defs(definitions, genes, matcher.exons)
+        observed = [forms for pair in pairs for forms in matcher.exchange_forms(pair)]
+        assembly = assemble_exchanges(held, genes, observed)
+        found.append(
+            ExchangesOfFile(
+                genes=genes,
+                assembly=assembly,
+                matches=tuple(matcher.match_exchanges(pairs, assembly.exchanges)),
+            )
+        )
+    return found
+
+
+def describe_join(join: JoinBetweenGenes) -> str:
+    """Write a join for the debug record: its two positions, side and ids.
+
+    Example:
+        >>> join = JoinBetweenGenes(
+        ...     lower=JunctionEnd("1", 25287801, KEEPS_LEFT),
+        ...     upper=JunctionEnd("1", 25405618, KEEPS_LEFT),
+        ...     junctions=(),
+        ... )
+        >>> describe_join(join)
+        '1:25287801-1:25405618(keeps=left,EVENT=.)'
+    """
+    return (
+        f"{join.lower.chrom}:{join.lower.pos}-{join.upper.chrom}:{join.upper.pos}"
+        f"(keeps={join.side},EVENT={'&'.join(join.event_ids) or '.'})"
+    )
 
 
 def _get_svlen_from_info(info: dict[str, str]) -> int:
