@@ -4,9 +4,10 @@ A form is what the rows of ruled carriers of a definition look like where they
 do not meet the criteria from the definition's own token. The first half tests
 rows of named samples against the forms in the file shipped beside the
 database. The second half tests what the loader refuses, on made-up files.
+The last part is the two lines that record an exchange observed as junctions.
 
-Nothing here goes through the matcher. Rows of named samples through the
-matcher, forms included, are in test_sv_matcher_worked_examples.py.
+Nothing in the first two parts goes through the matcher. Rows of named samples
+through the matcher, forms included, are in test_sv_matcher_worked_examples.py.
 
 Inputs are named by kind: long reads on aligner A, long reads on aligner B
 (linear), short reads.
@@ -16,22 +17,31 @@ import unittest
 from typing import NamedTuple
 
 from rbceq2.core_logic.large_variants import (
+    EXCHANGE_FORM_KIND,
     FORM_COLUMNS,
     FORM_MARGIN_BP,
+    SvEvent,
     SvForm,
     SvFormsFileError,
+    SvMatcher,
     fits_form,
+    load_coding_exons,
     load_db_defs,
     load_forms,
     meets_matching_criteria,
     parse_db_token,
     parse_forms,
+    select_best_per_vcf,
 )
 from rbceq2.db.db import prepare_db
 
 RHD_DELETION = ("1", "25272547_DEL_59419")  # RHD*01N.01
 GYPB_110KB = ("4", "143914828_del_110kb")  # GYPB*05N.01
 GYPB_19KB = ("4", "143990949_del_19kb")  # GYPB*05N.03
+# The exchange of RHD exons 4 to 7 for RHCE exons 4 to 7 (the 16 kb
+# conversion): the pair of RHD*03N.01, RHD*01N.06 and RHD*01N.07.
+RHD_STRETCH_REPLACED = ("1", "25300945_DEL_5784")
+RHCE_STRETCH_GIVEN = ("1", "25385710_INS_6431")
 
 ALIGNER_A = "long reads, aligner A"
 ALIGNER_B = "long reads, aligner B (linear)"
@@ -150,9 +160,10 @@ class TestRowsAgainstShippedForms(unittest.TestCase):
     def test_rows_outside_a_form_do_not_fit(self):
         self.check(OUTSIDE)
 
-    def test_the_shipped_file_holds_seven_forms_of_six_definitions(self):
-        # The last three record that a definition has been observed; its
-        # carriers meet the criteria from the token too.
+    def test_the_shipped_file_holds_nine_forms_of_eight_definitions(self):
+        # Three record that a definition has been observed; its carriers meet
+        # the criteria from the token too. The last two are the two halves of
+        # an exchange observed as junctions.
         self.assertEqual(
             {token: len(forms) for token, forms in self.forms.items()},
             {
@@ -162,6 +173,8 @@ class TestRowsAgainstShippedForms(unittest.TestCase):
                 ("4", "143991719_del_103kb"): 1,  # GYPB*05N.02
                 ("4", "143858891_del_224kb"): 1,  # GYPB*05N.05
                 ("4", "143999961_dup_119kb"): 1,  # GYP*401.02
+                RHD_STRETCH_REPLACED: 1,
+                RHCE_STRETCH_GIVEN: 1,
             },
         )
         self.assertEqual(
@@ -349,7 +362,7 @@ class TestWhatTheLoaderRefuses(unittest.TestCase):
         self.refused(forms_text(line(build="hg38")), "line 2: build 'hg38'")
 
     def test_an_unknown_row_kind(self):
-        for kind in ("del", "BND", "CNV", ""):
+        for kind in ("del", "bnd", "CNV", "INV", ""):
             with self.subTest(kind=kind):
                 self.refused(forms_text(line(row_kind=kind)), f"row_kind '{kind}'")
 
@@ -399,3 +412,122 @@ class TestWhatTheLoaderRefuses(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTheLinesOfAnExchange(unittest.TestCase):
+    """The two lines that record the exchange of RHD exons 4 to 7.
+
+    The exchange was observed as two junctions between RHD and RHCE, in
+    fifteen ruled carriers, and never as a row of its own. Each token of the
+    pair has one line: the stretch of RHD replaced, and the stretch of RHCE
+    given. The start and end of a line are the positions of the two junctions
+    in that gene.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.defs = load_db_defs(prepare_db(), svtoken_col="GRCh38")
+        cls.forms = load_forms(cls.defs, "GRCh38")
+        (cls.replaced,) = cls.forms[RHD_STRETCH_REPLACED]
+        (cls.given,) = cls.forms[RHCE_STRETCH_GIVEN]
+
+    def test_each_token_of_the_pair_has_one_line_of_the_exchange_kind(self):
+        self.assertEqual(EXCHANGE_FORM_KIND, "BND")
+        for form in (self.replaced, self.given):
+            with self.subTest(token=form.token):
+                self.assertEqual(form.row_kind, EXCHANGE_FORM_KIND)
+                self.assertEqual(form.carriers, 15)
+                self.assertEqual(form.input_kind, ALIGNER_A)
+
+    def test_the_ranges_are_the_ones_ruled(self):
+        self.assertEqual(
+            (self.replaced.start_low, self.replaced.start_high,
+             self.replaced.end_low, self.replaced.end_high,
+             self.replaced.length_low, self.replaced.length_high),
+            (25293828, 25293977, 25309659, 25310043, 15792, 16167),
+        )
+        self.assertEqual(
+            (self.given.start_low, self.given.start_high,
+             self.given.end_low, self.given.end_high,
+             self.given.length_low, self.given.length_high),
+            (25382403, 25382910, 25399388, 25399705, 16598, 17086),
+        )
+
+    def test_the_junctions_of_named_carriers_are_inside_the_ranges(self):
+        # (sample, junction positions in RHD, junction positions in RHCE).
+        # HG02283 is the plain case; HG01883 and HG03163 hold the shortest and
+        # the longest stretch of RHD; NA19391 and NA20294 its lowest and
+        # highest start.
+        carriers = [
+            ("HG02283", (25293924, 25309851), (25382590, 25399441)),
+            ("HG01883", (25293867, 25309659), (25382862, 25399705)),
+            ("HG03163", (25293876, 25310043), (25382403, 25399489)),
+            ("NA19391", (25293828, 25309990), (25382869, 25399536)),
+            ("NA20294", (25293977, 25309986), (25382790, 25399388)),
+        ]
+        for sample, in_rhd, in_rhce in carriers:
+            for form, (start, end) in ((self.replaced, in_rhd), (self.given, in_rhce)):
+                with self.subTest(sample=sample, token=form.token):
+                    self.assertTrue(form.start_low <= start <= form.start_high)
+                    self.assertTrue(form.end_low <= end <= form.end_high)
+                    self.assertTrue(
+                        form.length_low <= end - start <= form.length_high
+                    )
+
+    def test_the_one_junction_of_na19137_and_of_na19019_is_inside(self):
+        # NA19137 has the first junction only, NA19019 the second only.
+        self.assertTrue(
+            self.replaced.start_low <= 25293917 <= self.replaced.start_high
+        )
+        self.assertTrue(self.given.end_low <= 25399447 <= self.given.end_high)
+        self.assertTrue(self.replaced.end_low <= 25309674 <= self.replaced.end_high)
+        self.assertTrue(self.given.start_low <= 25382910 <= self.given.start_high)
+
+    def test_no_row_fits_a_line_of_an_exchange(self):
+        """HG02283's stretch of RHD, written as one row of any type."""
+        for row_type in ("DEL", "DUP", "INS", "BND", "CNV", "INV"):
+            with self.subTest(row_type=row_type):
+                self.assertFalse(
+                    fits_form(self.replaced, row_type, 25293924, 25309851, 15927)
+                )
+                self.assertFalse(
+                    fits_form(self.given, row_type, 25382590, 25399441, 16851)
+                )
+
+    def test_a_made_up_line_of_the_exchange_kind_is_read(self):
+        made_up = [parse_db_token("1", "100000_del_50kb", "MADE*01N.01")]
+        forms = parse_forms(forms_text(line(row_kind="BND")), made_up, "GRCh38")
+        (form,) = forms[("1", "100000_del_50kb")]
+        self.assertEqual(form.row_kind, EXCHANGE_FORM_KIND)
+        self.assertFalse(fits_form(form, "BND", 100500, 150500, 50050))
+        self.assertFalse(fits_form(form, "DEL", 100500, 150500, 50050))
+
+    def test_the_lines_mark_the_pair_observed(self):
+        """A deletion row that holds RHD exons 4 to 7, 400 bp before the token.
+
+        With nothing observed it is the best guess for the token. The line of
+        the exchange marks the token observed, so the row is given to nothing.
+        A row at the token still meets the criteria from it.
+        """
+        exons = load_coding_exons("GRCh38")
+        as_the_program = SvMatcher(forms=self.forms, exons=exons)
+        nothing_observed = SvMatcher(forms={}, exons=exons)
+
+        def given(matcher: SvMatcher, start: int, end: int) -> list[tuple[str, str]]:
+            row = SvEvent(
+                chrom="1", pos=start, end=end, svtype="DEL", svlen=start - end,
+                alt="<DEL>", id=".", qual=".", variant=f"1:{start}_DEL_{end - start}",
+                info={}, sample_fmt="GT", sample_value="0/1", filter_value="PASS",
+            )
+            best = select_best_per_vcf(matcher.match(self.defs, [row]))
+            return sorted({(match.db.raw, match.matched_by) for match in best})
+
+        self.assertEqual(
+            given(nothing_observed, 25300545, 25306929),
+            [("25300945_DEL_5784", "best_guess_exons(RHD:4-7)")],
+        )
+        self.assertEqual(given(as_the_program, 25300545, 25306929), [])
+        self.assertEqual(
+            given(as_the_program, 25300945, 25306729),
+            [("25300945_DEL_5784", "token")],
+        )

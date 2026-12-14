@@ -329,10 +329,19 @@ def positions_to_compare(
 # A recorded form of a definition: the rows that ruled carriers of it have, kept
 # for a definition whose carriers do not meet the criteria from its own token.
 # Forms live in a file beside the database, one line per form.
+#
+# A line of kind EXCHANGE_FORM_KIND is one half of an exchange between two
+# genes that was observed as junctions and not as a row of its own: the line
+# of the deletion token holds the stretch replaced, the line of the insertion
+# token the stretch given. Its start and end are the positions of the two
+# junctions in that gene, as the rows write them, and its length is the end
+# minus the start. Such a line marks its token as observed like any other
+# line. No single row is ever matched through it.
 FORMS_FILE = "sv_forms.tsv"
 FORM_MARGIN_BP = 300  # each range of a form is widened by this at both ends
 FORM_BUILDS = ("GRCh37", "GRCh38")
-FORM_ROW_KINDS = ("DEL", "DUP", "INS")
+EXCHANGE_FORM_KIND = "BND"
+FORM_ROW_KINDS = ("DEL", "DUP", "INS", EXCHANGE_FORM_KIND)
 FORM_COLUMNS = (
     "build",
     "chrom",
@@ -370,7 +379,11 @@ class SvForm:
         chrom (str): Chromosome name (no ``chr`` prefix).
         token (str): Database token the form belongs to, as the database
             writes it for that build.
-        row_kind (str): Type of the rows observed (DEL, DUP or INS).
+        row_kind (str): Type of the rows observed (DEL, DUP or INS), or
+            ``EXCHANGE_FORM_KIND`` for one half of an exchange observed as
+            junctions. For that kind the start and end are the positions of
+            the exchange's two junctions in one gene and the length is the end
+            minus the start.
         start_low (int): Lowest row start among the carriers.
         start_high (int): Highest row start among the carriers.
         end_low (int): Lowest row end among the carriers.
@@ -414,6 +427,10 @@ def fits_form(
     position slides, its start and end alone allow a far wider span of
     lengths than any carrier has.
 
+    A form of kind ``EXCHANGE_FORM_KIND`` is fitted by no row, a breakend row
+    included: it records an exchange assembled from two junctions, and one
+    row states one junction at most.
+
     Build and chromosome are not tested here. The caller looks forms up by
     chromosome and token, in the table that ``load_forms`` returns for the
     build in use. The kind of input a form was recorded from is not tested
@@ -448,7 +465,7 @@ def fits_form(
         >>> fits_form(form, "DUP", 25265487, 25335808, 70321)
         False
     """
-    if row_type != form.row_kind:
+    if form.row_kind == EXCHANGE_FORM_KIND or row_type != form.row_kind:
         return False
     return (
         _inside_widened(row_start, form.start_low, form.start_high)
@@ -1060,9 +1077,11 @@ class SvMatcher:
         size (``_same_exons``).
 
     A definition is observed when the forms file has a line for it in the
-    build in use. Such a definition is matched from its token and its forms
-    alone, never by exons: its breakpoints are known, and exons cannot tell
-    two events apart that hold the same ones.
+    build in use, of any kind. Such a definition is matched from its token and
+    its forms alone, never by exons: its breakpoints are known, and exons
+    cannot tell two events apart that hold the same ones. A line that records
+    one half of an exchange (``EXCHANGE_FORM_KIND``) marks its token observed
+    and is fitted by no row.
 
     Nothing else is read. No depth, support, quality or FILTER figure of a row
     decides whether it is matched, and no allowance on position grows with the
