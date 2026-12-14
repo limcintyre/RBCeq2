@@ -7,7 +7,8 @@ their long-read files on aligner A, with INFO cut down to the mate and the
 EVENT id, the sample value to the genotype and the row ids shortened.
 
 What each sample holds was ruled by the maintainer (worked example 9 and the
-assembly rulings of 14 December 2026). Nothing here is matched to a definition.
+assembly rulings of 14 December 2026). The first classes assemble exchanges;
+the last ones match them to the pairs of definitions that state them.
 """
 
 import unittest
@@ -24,8 +25,12 @@ from rbceq2.core_logic.large_variants import (
     PAIRED_NO_CHOICE,
     CodingExon,
     CodingExons,
+    SvForm,
+    SvFormsFileError,
+    SvMatcher,
     SvReader,
     assemble_exchanges,
+    exchange_defs,
     exchange_of_joins,
     facing_genes,
     fits_exchange_forms,
@@ -33,7 +38,9 @@ from rbceq2.core_logic.large_variants import (
     load_coding_exons,
     load_db_defs,
     load_forms,
+    rows_of_exchange,
 )
+from rbceq2.core_logic.utils import BeyondLogicError
 from rbceq2.db.db import prepare_db
 
 COLUMNS = [
@@ -212,7 +219,11 @@ SIXTEEN_KB = "RHD"
 
 
 def junctions(rows, with_ids=True):
-    """The junctions the reader makes of a sample's rows."""
+    """The junctions the reader makes of a sample's rows.
+
+    A genotype written with a colon (``0|1:25112958``) is a genotype and its
+    phase set.
+    """
     table = []
     for pos, row_id, alt, filter_value, mate, event, genotype in rows:
         info = "SVTYPE=BND"
@@ -220,8 +231,9 @@ def junctions(rows, with_ids=True):
             info += f";MATEID={mate}"
         if event and with_ids:
             info += f";EVENT={event}"
+        fmt = "GT:PS" if ":" in genotype else "GT"
         table.append(
-            ["chr1", pos, row_id, "N", alt, "30", filter_value, info, "GT", genotype]
+            ["chr1", pos, row_id, "N", alt, "30", filter_value, info, fmt, genotype]
         )
     return SvReader(pd.DataFrame(table, columns=COLUMNS)).junctions()
 
@@ -243,10 +255,13 @@ class Assembled(unittest.TestCase):
     def setUpClass(cls):
         cls.exons = load_coding_exons("GRCh38")
         cls.genes = facing_genes(cls.exons, "RHD", "RHCE")
-        forms = load_forms(load_db_defs(prepare_db(), svtoken_col="GRCh38"), "GRCh38")
+        cls.defs = load_db_defs(prepare_db(), svtoken_col="GRCh38")
+        forms = load_forms(cls.defs, "GRCh38")
         cls.observed = [
             (forms[("1", "25300945_DEL_5784")][0], forms[("1", "25385710_INS_6431")][0])
         ]
+        cls.pairs = exchange_defs(cls.defs, cls.genes, cls.exons)
+        cls.matcher = SvMatcher(forms=forms, exons=cls.exons)
 
     def assembled(self, rows, observed=True, with_ids=True):
         return assemble_exchanges(
@@ -255,6 +270,13 @@ class Assembled(unittest.TestCase):
 
     def built(self, rows, **how):
         return [figures(e) for e in self.assembled(rows, **how).exchanges]
+
+    def matched(self, rows, matcher=None):
+        """The matches of a sample's exchanges, assembled as the program does."""
+        matcher = matcher or self.matcher
+        observed = [f for pair in self.pairs for f in matcher.exchange_forms(pair)]
+        built = assemble_exchanges(junctions(rows), self.genes, observed)
+        return matcher.match_exchanges(self.pairs, built.exchanges)
 
     def left_over(self, rows, **how):
         """[(lower position of a join left unpaired, how many it could pair with)]."""
@@ -570,6 +592,230 @@ class TestAChoiceIsNotMade(Assembled):
             self.built(NA12766),
             [("RHCE", 25366893, 25409863, 25283586, 25324565, PAIRED_NO_CHOICE)],
         )
+
+
+SIXTEEN_KB_PAIR = ("1:25300945_DEL_5784", "1:25385710_INS_6431")
+HG02144_PAIR = ("1:25300943_DEL_21017", "1:25370466_INS_21675")
+
+# HG02283 and HG01883 as their files write the genotype and phase set of the
+# rows of the 16 kb conversion.
+HG02283_PHASED = [row[:6] + (row[6] + ":25112958",) for row in HG02283]
+HG01883_CONVERSION = [
+    (25293867, "b34", "N]chr1:25399705]", "PASS", "b45", "EVENT_4,EVENT_5", "1|0:25145974"),
+    (25309659, "b37", "[chr1:25382862[N", "PASS", "b42", "EVENT_5", "0/1:."),
+    (25382862, "b42", "[chr1:25309659[N", "PASS", "b37", "EVENT_5", "0/1:."),
+    (25399705, "b45", "N]chr1:25293867]", "PASS", "b34", "EVENT_4,EVENT_5", "0/1:."),
+]
+
+
+def with_row(rows, index, **changed):
+    """A sample's rows with one field of one row changed."""
+    names = ("pos", "id", "alt", "filter", "mate", "event", "genotype")
+    row = list(rows[index])
+    for name, value in changed.items():
+        row[names.index(name)] = value
+    return rows[:index] + [tuple(row)] + rows[index + 1 :]
+
+
+class TestThePairsOfTheDatabase(Assembled):
+    def test_fourteen_pairs_between_rhd_and_rhce(self):
+        self.assertEqual(len(self.pairs), 14)
+        self.assertEqual(
+            [pair.receives for pair in self.pairs], ["RHD"] * 8 + ["RHCE"] * 6
+        )
+
+    def test_alleles_that_hold_the_same_two_tokens_are_one_pair(self):
+        by_tokens = {pair.tokens: pair.alleles for pair in self.pairs}
+        self.assertEqual(
+            by_tokens[SIXTEEN_KB_PAIR], ("RHD*01N.06", "RHD*01N.07", "RHD*03N.01")
+        )
+        self.assertEqual(by_tokens[HG02144_PAIR], ("RHD*01EL.44", "RHD*03N.02"))
+
+    def test_each_pair_is_the_same_exons_of_the_two_genes(self):
+        held = set()
+        for pair in self.pairs:
+            numbers = [
+                tuple(e.number for e in self.matcher._exons_of(definition))
+                for definition in (pair.replaced, pair.given)
+            ]
+            self.assertEqual(sorted(numbers[0]), sorted(numbers[1]))
+            held.add((pair.receives, tuple(sorted(numbers[0]))))
+        # No two pairs hold the same exons in the same gene.
+        self.assertEqual(len(held), len(self.pairs))
+
+    def test_alleles_that_state_something_else_give_no_pair(self):
+        # RHD*01N.42 holds two deletions and two insertions; RHCE*01.44 a
+        # stretch of RHCE exon 5 against RHD exons 5 to 6; RHD*01W.150 one
+        # insertion alone.
+        paired = {allele for pair in self.pairs for allele in pair.alleles}
+        for allele in ("RHD*01N.42", "RHCE*01.44", "RHD*01W.150"):
+            with self.subTest(allele=allele):
+                self.assertNotIn(allele, paired)
+
+    def test_one_pair_is_observed_as_an_exchange(self):
+        observed = {
+            pair.tokens: self.matcher.exchange_forms(pair)
+            for pair in self.pairs
+            if self.matcher.exchange_forms(pair)
+        }
+        self.assertEqual(observed, {SIXTEEN_KB_PAIR: tuple(self.observed)})
+
+    def test_a_line_for_one_token_only_is_an_error_in_the_forms_file(self):
+        one = SvMatcher(
+            forms={("1", "25300945_DEL_5784"): (self.observed[0][0],)}, exons=self.exons
+        )
+        pair = next(p for p in self.pairs if p.tokens == SIXTEEN_KB_PAIR)
+        with self.assertRaises(SvFormsFileError) as caught:
+            one.exchange_forms(pair)
+        self.assertIn("25385710_INS_6431 has 0", str(caught.exception))
+
+
+class TestAnExchangeMatchedToItsPair(Assembled):
+    def test_hg02283_is_matched_through_the_two_lines(self):
+        (match,) = self.matched(HG02283_PHASED)
+        lines = (self.observed[0][0].line, self.observed[0][1].line)
+        self.assertEqual(match.pair.tokens, SIXTEEN_KB_PAIR)
+        self.assertEqual(match.matched_by, f"form(sv_forms.tsv:{lines[0]},{lines[1]})")
+        self.assertEqual(
+            match.source, "1:25293924-1:25399441 and 1:25309851-1:25382590"
+        )
+        self.assertEqual(
+            (match.genotype, match.phase_set, match.filter_value),
+            ("0|1", "25112958", "PASS"),
+        )
+        self.assertEqual(match.exchange.paired_by, PAIRED_AS_OBSERVED)
+
+    def test_hg02144_is_matched_by_its_exons(self):
+        """Its stretch is 29.6 kb against the definition's 21 kb: no length test."""
+        (match,) = self.matched(HG02144)
+        self.assertEqual(match.pair.tokens, HG02144_PAIR)
+        self.assertEqual(match.matched_by, "best_guess_exons(RHD:4-9<RHCE:4-9)")
+        self.assertEqual(
+            (match.genotype, match.phase_set, match.filter_value),
+            ("0/1", ".", "LowSupport"),
+        )
+        self.assertEqual(match.exchange.paired_by, PAIRED_NO_CHOICE)
+
+    def test_only_the_exchange_that_states_a_pair_is_matched(self):
+        # HG01883 and HG03198 hold a second exchange, NA20294 the common one
+        # of RHCE exon 2: none of those is a pair of the database.
+        for rows, genotype in ((HG01883, "0/1"), (HG03198, "1/1"), (NA20294, "0|1")):
+            with self.subTest(first_row=rows[0]):
+                (match,) = self.matched(rows)
+                self.assertEqual(match.pair.tokens, SIXTEEN_KB_PAIR)
+                self.assertEqual(match.genotype, genotype)
+                self.assertEqual(len(rows_of_exchange(match.exchange)), 4)
+
+    def test_exchanges_that_state_no_pair_are_matched_to_nothing(self):
+        for rows in (NA18612, HG00427, HG02938, NA12766, HG00125):
+            with self.subTest(first_row=rows[0]):
+                self.assertEqual(self.matched(rows), [])
+
+    def test_a_carrier_with_one_junction_is_not_matched(self):
+        for rows in (NA19137, HG04039):
+            with self.subTest(first_row=rows[0]):
+                self.assertEqual(self.matched(rows), [])
+
+    def test_the_observed_pair_is_never_matched_by_its_exons(self):
+        # HG02283 with its first junction 700 bp along: still exons 4 to 7 of
+        # both genes, and outside the lines of the forms file.
+        rows = [
+            (25294624, "b35", "N]chr1:25398741]", "PASS", "b38", "EVENT_4", "0|1"),
+            HG02283[1],
+            HG02283[2],
+            (25398741, "b38", "N]chr1:25294624]", "PASS", "b35", "EVENT_4", "0|1"),
+        ]
+        (exchange,) = assemble_exchanges(junctions(rows), self.genes).exchanges
+        held = self.exons.touched("1", *exchange.replaced)
+        self.assertEqual([e.number for e in held], [4, 5, 6, 7])
+        self.assertEqual(self.matched(rows), [])
+
+    def test_the_same_exons_the_other_way_round_are_another_pair(self):
+        # Made up: HG02283's junctions with the sides exchanged, so that RHCE
+        # receives exons 4 to 7 of RHD. That is RHCE*01.34, never observed.
+        rows = [
+            (25293924, "b35", "[chr1:25399441[N", "PASS", "b38", "EVENT_4", "0/1"),
+            (25309851, "b36", "N]chr1:25382590]", "PASS", "b37", "EVENT_4", "0/1"),
+            (25382590, "b37", "N]chr1:25309851]", "PASS", "b36", "EVENT_4", "0/1"),
+            (25399441, "b38", "[chr1:25293924[N", "PASS", "b35", "EVENT_4", "0/1"),
+        ]
+        (match,) = self.matched(rows)
+        self.assertEqual(match.pair.alleles, ("RHCE*01.34",))
+        self.assertEqual(match.matched_by, "best_guess_exons(RHCE:4-7<RHD:4-7)")
+
+    def test_a_token_with_a_line_of_another_kind_is_not_matched_by_exons(self):
+        seen_as_a_row = SvForm(
+            build="GRCh38", chrom="1", token="25300943_DEL_21017", row_kind="DEL",
+            start_low=25293919, start_high=25293919, end_low=25323472,
+            end_high=25323472, length_low=29553, length_high=29553, carriers=1,
+            examples="HG02144", input_kind="made up", ruled="made up", note="",
+            line=99,
+        )
+        matcher = SvMatcher(
+            forms={("1", "25300943_DEL_21017"): (seen_as_a_row,)}, exons=self.exons
+        )
+        self.assertEqual(self.matched(HG02144, matcher), [])
+
+
+class TestTheGenotypeOfAMatchedExchange(Assembled):
+    def test_hg01883_rows_phased_and_not_give_an_unphased_genotype(self):
+        (match,) = self.matched(HG01883_CONVERSION)
+        self.assertEqual((match.genotype, match.phase_set), ("0/1", "."))
+
+    def test_rows_in_two_phase_sets_give_an_unphased_genotype(self):
+        rows = with_row(HG02283_PHASED, 3, genotype="0|1:25372929")
+        (match,) = self.matched(rows)
+        self.assertEqual((match.genotype, match.phase_set), ("0/1", "."))
+
+    def test_rows_phased_both_ways_give_an_unphased_genotype(self):
+        rows = with_row(HG02283_PHASED, 3, genotype="1|0:25112958")
+        (match,) = self.matched(rows)
+        self.assertEqual((match.genotype, match.phase_set), ("0/1", "."))
+
+    def test_rows_that_disagree_on_copies_are_refused(self):
+        rows = with_row(HG02283, 1, genotype="1/1")
+        with self.assertRaises(BeyondLogicError) as caught:
+            self.matched(rows)
+        said = str(caught.exception)
+        self.assertIn("rows_disagree_on_genotype", said)
+        self.assertIn("1:25300945_DEL_5784+1:25385710_INS_6431", said)
+        self.assertIn("1:25309851 ALT=[chr1:25382590[N GT=1/1", said)
+
+    def test_an_exchange_that_states_no_pair_is_never_refused(self):
+        rows = with_row(HG02938, 1, genotype="1/1")
+        self.assertEqual(self.matched(rows), [])
+
+    def test_a_row_with_no_allele_called_states_nothing(self):
+        rows = with_row(HG02283_PHASED, 2, genotype="./.:.")
+        (match,) = self.matched(rows)
+        self.assertEqual((match.genotype, match.phase_set), ("0/1", "."))
+        nothing = [row[:6] + ("./.",) for row in HG02283]
+        (match,) = self.matched(nothing)
+        self.assertEqual((match.genotype, match.phase_set), ("./.", "."))
+
+    def test_the_filter_is_pass_only_when_every_row_is(self):
+        self.assertEqual(self.matched(HG02283)[0].filter_value, "PASS")
+        one = with_row(HG02283, 0, filter="LowSupport")
+        self.assertEqual(self.matched(one)[0].filter_value, "LowSupport")
+        two = with_row(one, 2, filter="q5;LowSupport")
+        self.assertEqual(self.matched(two)[0].filter_value, "LowSupport;q5")
+
+    def test_two_exchanges_for_one_pair_are_refused(self):
+        # Made up: HG02283's conversion and a second one 350 bp inside it,
+        # under another id. Each junction fits the observed exchange with two
+        # partners, so the ids pair them, and both exchanges fit the pair.
+        second = [
+            (25294274, "c35", "N]chr1:25399091]", "PASS", "c38", "EVENT_9", "0|1"),
+            (25310201, "c36", "[chr1:25382240[N", "PASS", "c37", "EVENT_9", "0|1"),
+            (25382240, "c37", "[chr1:25310201[N", "PASS", "c36", "EVENT_9", "0|1"),
+            (25399091, "c38", "N]chr1:25294274]", "PASS", "c35", "EVENT_9", "0|1"),
+        ]
+        self.assertEqual(len(self.matched(second)), 1)
+        built = self.built(HG02283 + second)
+        self.assertEqual([f[5] for f in built], [PAIRED_BY_ID, PAIRED_BY_ID])
+        with self.assertRaises(BeyondLogicError) as caught:
+            self.matched(HG02283 + second)
+        self.assertIn("two_exchanges_for_one_pair", str(caught.exception))
 
 
 if __name__ == "__main__":

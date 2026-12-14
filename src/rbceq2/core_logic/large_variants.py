@@ -1083,6 +1083,17 @@ class SvMatcher:
     one half of an exchange (``EXCHANGE_FORM_KIND``) marks its token observed
     and is fitted by no row.
 
+    An exchange assembled from junctions is matched to a pair of definitions
+    by ``match_exchanges``, in one of two ways:
+
+      - through the forms: both tokens of the pair have a line of kind
+        ``EXCHANGE_FORM_KIND``, and the exchange fits the two lines
+        (``fits_exchange_forms``);
+      - by its exons, where neither token has a line of any kind: the same
+        gene receives, the stretch replaced holds exactly the coding exons the
+        pair's deletion holds, and the stretch given exactly those its
+        insertion holds. There is no test of length.
+
     Nothing else is read. No depth, support, quality or FILTER figure of a row
     decides whether it is matched, and no allowance on position grows with the
     size of the event or the confidence interval a row reports.
@@ -1298,6 +1309,169 @@ class SvMatcher:
             selected.append(tied[0])
 
         return sorted(selected, key=lambda r: (r.db.chrom, r.db.pos, r.distance))
+
+    def _exons_of(self, definition: SvDef) -> tuple[CodingExon, ...]:
+        """The coding exons a definition written as a size holds."""
+        key = (definition.chrom, definition.raw)
+        if key not in self._exons_of_token:
+            self._exons_of_token[key] = self.exons.touched(
+                definition.chrom, definition.pos + 1, definition.pos + definition.length
+            )
+        return self._exons_of_token[key]
+
+    def exchange_forms(self, pair: ExchangeDef) -> tuple[tuple[SvForm, SvForm], ...]:
+        """Give the recorded forms of a pair: one form for each of its tokens.
+
+        A pair is observed as an exchange when both its tokens have a line of
+        kind ``EXCHANGE_FORM_KIND``. Where each has several, the first line of
+        one token goes with the first of the other, and so on in file order.
+
+        Args:
+            pair (ExchangeDef): A pair of definitions.
+
+        Returns:
+            tuple[tuple[SvForm, SvForm], ...]: For each recorded form of the
+            pair, the form of the stretch replaced and that of the stretch
+            given. Empty for a pair not observed as an exchange.
+
+        Raises:
+            SvFormsFileError: The two tokens do not have the same number of
+                such lines, so a line has no partner.
+        """
+        replaced, given = (
+            tuple(
+                form
+                for form in self.forms.get((definition.chrom, definition.raw), ())
+                if form.row_kind == EXCHANGE_FORM_KIND
+            )
+            for definition in (pair.replaced, pair.given)
+        )
+        if len(replaced) != len(given):
+            raise SvFormsFileError(
+                f"{FORMS_FILE}: an exchange is recorded by a {EXCHANGE_FORM_KIND} "
+                f"line for each of its two tokens; {pair.replaced.raw} has "
+                f"{len(replaced)} and {pair.given.raw} has {len(given)}"
+            )
+        return tuple(zip(replaced, given))
+
+    def fit_exchange(
+        self, pair: ExchangeDef, exchange: Exchange
+    ) -> (
+        tuple[
+            tuple[SvForm, SvForm] | None,
+            tuple[tuple[CodingExon, ...], tuple[CodingExon, ...]],
+        ]
+        | None
+    ):
+        """Match one exchange to one pair: through its forms or by its exons.
+
+        Args:
+            pair (ExchangeDef): A pair of definitions.
+            exchange (Exchange): An assembled exchange.
+
+        Returns:
+            The forms fitted (None when matched by exons) and the coding exons
+            replaced and given (empty when matched through the forms); or
+            None if the exchange is not matched to the pair.
+        """
+        if (
+            exchange.chrom != pair.replaced.chrom
+            or exchange.receives != pair.receives
+            or exchange.gives != pair.gives
+        ):
+            return None
+        recorded = self.exchange_forms(pair)
+        if recorded:
+            for forms in recorded:
+                if fits_exchange_forms(exchange, *forms):
+                    return (forms, ((), ()))
+            return None
+        if any(
+            self.forms.get((definition.chrom, definition.raw))
+            for definition in (pair.replaced, pair.given)
+        ):
+            return None
+        of_pair = (self._exons_of(pair.replaced), self._exons_of(pair.given))
+        if not of_pair[0] or not of_pair[1]:
+            return None
+        of_exchange = (
+            self.exons.touched(exchange.chrom, *exchange.replaced),
+            self.exons.touched(exchange.chrom, *exchange.given),
+        )
+        return (None, of_exchange) if of_exchange == of_pair else None
+
+    def match_exchanges(
+        self, pairs: Iterable[ExchangeDef], exchanges: Iterable[Exchange]
+    ) -> list[ExchangeMatch]:
+        """Match assembled exchanges to the pairs of definitions they state.
+
+        Each match carries one genotype, phase set and FILTER for both tokens
+        of its pair, read from every row of the exchange's junctions
+        (``genotype_of_rows``, ``filter_of_rows``). An exchange matched to no
+        pair is never refused, whatever its rows say.
+
+        Args:
+            pairs (Iterable[ExchangeDef]): Pairs, as ``exchange_defs`` gives
+                them.
+            exchanges (Iterable[Exchange]): Exchanges of one file, as
+                ``assemble_exchanges`` gives them.
+
+        Returns:
+            list[ExchangeMatch]: One match per pair an exchange was matched
+            to, in order of the pair's position. No allele is chosen.
+
+        Raises:
+            BeyondLogicError: The rows of a matched exchange call different
+                alleles (one copy in one row, two in another); or two
+                exchanges of the file are matched to one pair.
+            SvFormsFileError: As ``exchange_forms``.
+        """
+        held = list(exchanges)
+        matches: list[ExchangeMatch] = []
+        for pair in pairs:
+            fitted = [
+                (exchange, found)
+                for exchange in held
+                if (found := self.fit_exchange(pair, exchange)) is not None
+            ]
+            if not fitted:
+                continue
+            name = "+".join(pair.tokens)
+            if len(fitted) > 1:
+                raise BeyondLogicError(
+                    f"Two exchanges of one file are matched to {name}: "
+                    + "; ".join(
+                        f"{exchange.source} paired_by={exchange.paired_by}"
+                        for exchange, _found in fitted
+                    ),
+                    raised_by="SvMatcher.match_exchanges/two_exchanges_for_one_pair",
+                )
+            (exchange, (forms, exons)), = fitted
+            rows = rows_of_exchange(exchange)
+            stated = genotype_of_rows(rows)
+            if stated is None:
+                raise BeyondLogicError(
+                    f"The rows of the exchange matched to {name} call different "
+                    f"alleles: "
+                    + "; ".join(
+                        f"{row.chrom}:{row.pos} ALT={row.alt} "
+                        f"GT={row.sample_value.split(':', 1)[0]}"
+                        for row in rows
+                    ),
+                    raised_by="SvMatcher.match_exchanges/rows_disagree_on_genotype",
+                )
+            matches.append(
+                ExchangeMatch(
+                    pair=pair,
+                    exchange=exchange,
+                    forms=forms,
+                    exons=exons,
+                    genotype=stated[0],
+                    phase_set=stated[1],
+                    filter_value=filter_of_rows(rows),
+                )
+            )
+        return matches
 
     def _evidence_key(self, event: SvEvent) -> tuple:
         """Compare evidence used downstream without treating quality as a vote.
@@ -2347,6 +2521,14 @@ class Exchange:
                 found.append(junction)
         return tuple(found)
 
+    @property
+    def source(self) -> str:
+        """The two joins, the one that keeps the left first, as positions."""
+        return " and ".join(
+            f"{self.chrom}:{join.lower.pos}-{self.chrom}:{join.upper.pos}"
+            for join in (self.keeps_left, self.keeps_right)
+        )
+
 
 def exchange_of_joins(
     keeps_left: JoinBetweenGenes, keeps_right: JoinBetweenGenes, genes: FacingGenes
@@ -2578,6 +2760,257 @@ def assemble_exchanges(
         key=lambda e: (e.keeps_left.lower, e.keeps_right.lower, e.receives)
     )
     return ExchangeAssembly(exchanges=tuple(built), unpaired=tuple(unpaired))
+
+
+# ---- matching an exchange to the pair of definitions that states it ----
+#
+# The database writes an exchange as two tokens held by one allele: a deletion
+# in the gene that receives (the stretch replaced) and an insertion in the
+# other gene (the stretch given). An assembled exchange is matched to the pair,
+# never to one token of it.
+
+
+@dataclass(slots=True, frozen=True)
+class ExchangeDef:
+    """A pair of definitions that together state one exchange.
+
+    Attributes:
+        replaced (SvDef): The deletion: the stretch replaced, in the gene that
+            receives. The stretch is the base after its position and as many
+            bases as its size.
+        given (SvDef): The insertion: the stretch given, in the other gene,
+            counted the same way.
+        receives (str): The gene that holds the exchange.
+        gives (str): The gene whose stretch it carries.
+        alleles (tuple[str, ...]): Every allele that holds both tokens, in
+            order of name.
+    """
+
+    replaced: SvDef
+    given: SvDef
+    receives: str
+    gives: str
+    alleles: tuple[str, ...]
+
+    @property
+    def tokens(self) -> tuple[str, str]:
+        """The two tokens as the variant table writes them, the deletion first."""
+        return (
+            f"{self.replaced.chrom}:{self.replaced.raw}",
+            f"{self.given.chrom}:{self.given.raw}",
+        )
+
+
+def exchange_defs(
+    db_defs: Iterable[SvDef], genes: FacingGenes, exons: CodingExons
+) -> list[ExchangeDef]:
+    """Give the pairs of definitions that state an exchange between two genes.
+
+    An allele states an exchange when, of its definitions written as a size
+    whose stretch lies in the ground of the two genes, exactly one is a
+    deletion and exactly one an insertion, the two lie in different genes, and
+    the two stretches hold coding exons of the same numbers: exons 4 to 7 of
+    one gene replaced by exons 4 to 7 of the other. An allele that holds more
+    of either kind, or whose two stretches hold different exons, states
+    something other than one such exchange and gives no pair. Alleles that
+    hold the same two tokens give one pair.
+
+    Args:
+        db_defs (Iterable[SvDef]): Definitions of the build in use, as
+            ``load_db_defs`` returns them.
+        genes (FacingGenes): The two genes.
+        exons (CodingExons): The coding exons of the build in use.
+
+    Returns:
+        list[ExchangeDef]: The pairs, in order of the deletion's position and
+        then the two tokens.
+    """
+
+    def gene_of(definition: SvDef) -> str:
+        first = genes.gene_at(definition.chrom, definition.pos + 1)
+        last = genes.gene_at(definition.chrom, definition.pos + definition.length)
+        return first if first == last else ""
+
+    by_allele: dict[str, list[SvDef]] = defaultdict(list)
+    for definition in db_defs:
+        if (
+            definition.svtype in ("DEL", "INS")
+            and written_as_a_size(definition.raw)
+            and gene_of(definition)
+        ):
+            by_allele[definition.id].append(definition)
+
+    pairs: dict[tuple[str, str], tuple[SvDef, SvDef, list[str]]] = {}
+    for allele, held in by_allele.items():
+        deletions = {d.raw: d for d in held if d.svtype == "DEL"}
+        insertions = {d.raw: d for d in held if d.svtype == "INS"}
+        if len(deletions) != 1 or len(insertions) != 1:
+            continue
+        (replaced,), (given,) = deletions.values(), insertions.values()
+        if gene_of(replaced) == gene_of(given):
+            continue
+        numbers = [
+            [
+                exon.number
+                for exon in exons.touched(d.chrom, d.pos + 1, d.pos + d.length)
+            ]
+            for d in (replaced, given)
+        ]
+        if not numbers[0] or sorted(numbers[0]) != sorted(numbers[1]):
+            continue
+        key = (replaced.raw, given.raw)
+        pairs.setdefault(key, (replaced, given, []))[2].append(allele)
+    return [
+        ExchangeDef(
+            replaced=replaced,
+            given=given,
+            receives=gene_of(replaced),
+            gives=gene_of(given),
+            alleles=tuple(sorted(set(alleles))),
+        )
+        for replaced, given, alleles in sorted(
+            pairs.values(), key=lambda pair: (pair[0].pos, pair[0].raw, pair[1].raw)
+        )
+    ]
+
+
+@dataclass(slots=True, frozen=True)
+class ExchangeMatch:
+    """One assembled exchange matched to one pair of definitions.
+
+    Both tokens of the pair carry the one genotype, phase set and FILTER given
+    here; they are read from every row of the exchange's junctions.
+
+    Attributes:
+        pair (ExchangeDef): The pair of definitions matched.
+        exchange (Exchange): The exchange, with its junctions and their rows.
+        forms (tuple[SvForm, SvForm] | None): The forms the exchange fitted,
+            that of the stretch replaced first; None when matched by exons.
+        exons (tuple[tuple[CodingExon, ...], tuple[CodingExon, ...]]): The
+            coding exons replaced and the coding exons given, when the
+            exchange was matched by them; two empty tuples otherwise.
+        genotype (str): The genotype every row states. Phased, as written,
+            only where every row is phased alike in one phase set; otherwise
+            unphased.
+        phase_set (str): The phase set of a phased genotype, or ``.``.
+        filter_value (str): ``PASS`` when every row is; otherwise every other
+            FILTER value the rows carry, in order, joined by ``;``.
+    """
+
+    pair: ExchangeDef
+    exchange: Exchange
+    forms: tuple[SvForm, SvForm] | None
+    exons: tuple[tuple[CodingExon, ...], tuple[CodingExon, ...]]
+    genotype: str
+    phase_set: str
+    filter_value: str
+
+    @property
+    def matched_by(self) -> str:
+        """Say how the exchange was matched, for the debug record.
+
+        Returns:
+            str: The forms file and the lines of the two forms it fitted, or
+            ``best_guess_exons(...)`` with the exons replaced, ``<`` and the
+            exons given.
+        """
+        if self.forms is not None:
+            return f"form({FORMS_FILE}:{self.forms[0].line},{self.forms[1].line})"
+        return (
+            f"best_guess_exons({describe_exons(self.exons[0])}"
+            f"<{describe_exons(self.exons[1])})"
+        )
+
+    @property
+    def source(self) -> str:
+        """The two joins of the exchange, for the debug record."""
+        return self.exchange.source
+
+
+def rows_of_exchange(exchange: Exchange) -> tuple[SvEvent, ...]:
+    """Give every row of an exchange's junctions, each once, in file order."""
+    found: list[SvEvent] = []
+    for junction in exchange.junctions:
+        for row in junction.rows:
+            if not any(row is held for held in found):
+                found.append(row)
+    return tuple(sorted(found, key=lambda row: (row.pos, row.id, row.alt)))
+
+
+def genotype_of_rows(rows: Iterable[SvEvent]) -> tuple[str, str] | None:
+    """Give the one genotype a set of rows states, with its phase set.
+
+    Rows agree when they call the same alleles, whatever the order and whether
+    phased or not: ``0/1``, ``0|1`` and ``1|0`` agree; ``0/1`` and ``1/1`` do
+    not. A row with no allele called (``./.``) states nothing and is left out.
+    The phase is carried only where every row is phased, written alike and in
+    the same phase set.
+
+    Args:
+        rows (Iterable[SvEvent]): Rows of one event.
+
+    Returns:
+        tuple[str, str] | None: The genotype and its phase set (``.`` for an
+        unphased genotype), or None where two rows call different alleles.
+        ``./.`` where no row calls an allele.
+
+    Example:
+        >>> def row(gt, ps="."):
+        ...     return SvEvent(
+        ...         chrom="1", pos=1, end=1, svtype="BND", svlen=0, alt="N]1:9]",
+        ...         id="r", qual=None, variant="", info={},
+        ...         cipos=ConfidenceInterval(0, 0), ciend=ConfidenceInterval(0, 0),
+        ...         sample_fmt="GT:PS", sample_value=f"{gt}:{ps}",
+        ...     )
+        >>> genotype_of_rows([row("0|1", "7"), row("0|1", "7")])
+        ('0|1', '7')
+        >>> genotype_of_rows([row("0|1", "7"), row("1|0", "7"), row("0/1")])
+        ('0/1', '.')
+        >>> genotype_of_rows([row("0/1"), row("1/1")]) is None
+        True
+        >>> genotype_of_rows([row("1/1"), row("./.")])
+        ('1/1', '.')
+    """
+    written: list[tuple[str, str]] = []
+    for row in rows:
+        values = dict(zip(row.sample_fmt.split(":"), row.sample_value.split(":")))
+        written.append(
+            (values.get("GT", ".").strip(), values.get("PS", ".").strip() or ".")
+        )
+    called = [
+        (gt, ps)
+        for gt, ps in written
+        if any(allele != "." for allele in re.split(r"[/|]", gt))
+    ]
+    if not called:
+        return ("./.", ".")
+    alleles = {tuple(sorted(re.split(r"[/|]", gt))) for gt, _ps in called}
+    if len(alleles) > 1:
+        return None
+    if (
+        len(called) == len(written)
+        and len(set(called)) == 1
+        and "|" in called[0][0]
+    ):
+        return called[0]
+    return ("/".join(alleles.pop()), ".")
+
+
+def filter_of_rows(rows: Iterable[SvEvent]) -> str:
+    """Give the one FILTER value a set of rows carries.
+
+    Returns:
+        str: ``PASS`` when every row is; otherwise every other value the rows
+        carry, each once, in order, joined by ``;``.
+    """
+    values = {
+        value.strip()
+        for row in rows
+        for value in (row.filter_value or ".").split(";")
+        if value.strip()
+    }
+    others = sorted(values - {"PASS"})
+    return ";".join(others) if others else "PASS"
 
 
 def _get_svlen_from_info(info: dict[str, str]) -> int:
