@@ -65,7 +65,9 @@ def raw_results(
 
 
 def make_blood_groups(
-    res: dict[str, list[Allele]], sample: str
+    res: dict[str, list[Allele]],
+    sample: str,
+    exchange_tokens: frozenset[str] = frozenset(),
 ) -> dict[str, BloodGroup]:
     """Create a dictionary of BloodGroup objects from allele data.
 
@@ -78,6 +80,9 @@ def make_blood_groups(
             A dictionary mapping blood group names to a list of Allele objects.
         sample (str):
             The sample identifier to be associated with each BloodGroup.
+        exchange_tokens (frozenset[str]):
+            Tokens that entered through an exchange between two genes; see
+            BloodGroup.exchange_tokens. Defaults to none.
 
     Returns:
         dict[str, BloodGroup]:
@@ -86,7 +91,10 @@ def make_blood_groups(
     new_dict: dict[str, BloodGroup] = {}
     for blood_group, alleles in res.items():
         new_dict[blood_group] = BloodGroup(
-            type=blood_group, alleles={AlleleState.RAW: alleles}, sample=sample
+            type=blood_group,
+            alleles={AlleleState.RAW: alleles},
+            sample=sample,
+            exchange_tokens=exchange_tokens,
         )
 
     return new_dict
@@ -1041,8 +1049,13 @@ def _modify_variant_pool_with_large_indel(
     bg_type: str,
     is_phase_pool: bool = False,
     chrom_copies: int = 2,
+    exchange_tokens: frozenset[str] = frozenset(),
 ) -> dict:
     """Internal helper to adjust variant zygosity when large deletions are present.
+
+    A deletion token that entered through an exchange between two genes is passed by:
+    the stretch it names was replaced by the other gene's sequence, not removed, so a
+    variant inside it keeps the copies its own row states.
 
     A deletion reaches here labelled HOM, HET or HEM, and HEM is the one that means two
     opposite things. It is one copy of the locus carrying one copy of the token, which
@@ -1073,6 +1086,8 @@ def _modify_variant_pool_with_large_indel(
         is_phase_pool (bool): If True, expects phase notation ('1/1', '1'),
             otherwise Zygosity enums. Defaults to False.
         chrom_copies (int): Copies of the region the sample was born with. Defaults to 2.
+        exchange_tokens (frozenset[str]): Tokens that entered through an exchange
+            between two genes, which are not deletions. Defaults to none.
 
     Returns:
         dict: Modified variant pool dictionary, or empty dict if no modifications needed.
@@ -1083,6 +1098,8 @@ def _modify_variant_pool_with_large_indel(
 
     big_dels = []
     for variant in variant_pool:
+        if variant in exchange_tokens:
+            continue
         no_seq_variant = collapse_variant(variant)
         if "DEL" in no_seq_variant.upper():
             big_dels.append(
@@ -1252,6 +1269,7 @@ def modify_variant_pool_if_large_indel(bg: BloodGroup) -> BloodGroup:
         bg.type,
         is_phase_pool=False,
         chrom_copies=bg.chrom_copies,
+        exchange_tokens=bg.exchange_tokens,
     )
 
     if new_variant_pool:
@@ -1299,6 +1317,7 @@ def modify_variant_phase_pool_if_large_indel(bg: BloodGroup) -> BloodGroup:
         bg.type,
         is_phase_pool=True,
         chrom_copies=bg.chrom_copies,
+        exchange_tokens=bg.exchange_tokens,
     )
 
     if new_variant_pool:
@@ -1478,8 +1497,13 @@ def modify_phase_of_large_indel(bg: BloodGroup, phased: bool) -> BloodGroup:
     if not phased:
         return bg
 
+    # A token that entered through an exchange between two genes is not a deletion
+    # and is passed by here, both as a deletion to place and as one that places the
+    # reference tokens inside it. See BloodGroup.exchange_tokens.
     unphased_big_dels = []
     for variant, phase in bg.variant_pool_phase.items():
+        if variant in bg.exchange_tokens:
+            continue
         if ("del" in variant.lower() or "DEL" in variant) and "/" in phase:
             unphased_big_dels.append(variant)
 
@@ -1534,6 +1558,8 @@ def modify_phase_of_large_indel(bg: BloodGroup, phased: bool) -> BloodGroup:
 
     all_deletions = {}
     for variant, phase in bg.variant_pool_phase.items():
+        if variant in bg.exchange_tokens:
+            continue
         if ("del" in variant.lower() or "DEL" in variant) and "|" in phase:
             # The orientation written below is the opposite of this deletion's and is
             # recorded against common_phase_set, so the deletion has to be in that

@@ -304,6 +304,7 @@ class BloodGroup:
     chrom_copies: int = 2
     locus_copies: int | None = None
     unreadable: str | None = None
+    exchange_tokens: frozenset[str] = frozenset()
     genotypes: list[str] = field(default_factory=list)
     single_slot_genotypes: list[str] = field(default_factory=list)
     phenotypes: dict[PhenoType, dict[Pair, list[Antigen]]] = field(
@@ -414,6 +415,22 @@ class BloodGroup:
             process_genetic_data declines to pair it for exactly that reason: with no
             alleles and no gate, NoVariantStrategy would hand back the reference pair and
             the tool would assert wildtype for a gene whose input it could not read.
+        exchange_tokens (frozenset[str]):
+            Tokens that entered the sample's variants through an exchange between two
+            genes, not through a row of their own. Empty unless an exchange was
+            matched.
+
+            The deletion token of an exchange names a stretch that the other gene's
+            sequence replaced. Nothing was removed: both chromosomes still carry
+            sequence there. So the steps that act on a deletion pass these tokens by -
+            a variant inside the stretch keeps the copies its own row states, and
+            neither is the token's phase inferred from the variants inside it nor
+            theirs from it.
+
+            Phase is passed by for now. Whether an exchange's phase can be inferred
+            as a deletion's is has not been measured on well phased input, and
+            inferring it for the deletion token alone would leave the two tokens of
+            one exchange stating different phase.
         genotypes (List[str]):
             List of genotypes associated with the blood group.
         single_slot_genotypes (List[str]):

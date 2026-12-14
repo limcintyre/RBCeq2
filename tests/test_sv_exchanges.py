@@ -51,6 +51,13 @@ from rbceq2.core_logic.utils import (
     sub_alleles_relationships,
 )
 from rbceq2.db.db import Db, build_antigen_map_for_checks, prepare_db
+from rbceq2.core_logic.alleles import BloodGroup
+from rbceq2.core_logic.constants import AlleleState
+from rbceq2.core_logic.data_procesing import (
+    _modify_variant_pool_with_large_indel,
+    make_blood_groups,
+    modify_phase_of_large_indel,
+)
 from rbceq2.main import enter_exchange, find_hits, parse_args
 
 COLUMNS = [
@@ -947,7 +954,7 @@ class TestACarrierThroughTheProgram(unittest.TestCase):
         cls.relationships = {bg_type: relationships}
         cls.ant_mapping = build_antigen_map_for_checks(cls.db.df)
 
-    def run_rows(self, rows, *flags):
+    def run_rows(self, rows, *flags, small_rows=()):
         table = []
         for pos, row_id, alt, filter_value, mate, event, genotype in rows:
             info = "SVTYPE=BND"
@@ -961,6 +968,11 @@ class TestACarrierThroughTheProgram(unittest.TestCase):
                  genotype]
             )
         table.append(["chr1", "25317062", ".", "T", "C", "50", "PASS", ".", "GT", "1/1"])
+        for pos, ref, alt, genotype in small_rows:
+            fmt = "GT:PS" if ":" in genotype else "GT"
+            table.append(
+                ["chr1", str(pos), ".", ref, alt, "50", "PASS", ".", fmt, genotype]
+            )
         lines = []
         sink = logger.add(lines.append, level="DEBUG", format="{message}")
         try:
@@ -1058,6 +1070,132 @@ class TestACarrierThroughTheProgram(unittest.TestCase):
         with self.assertRaises(BeyondLogicError) as caught:
             self.run_rows(with_row(HG02283, 1, genotype="1/1"))
         self.assertIn("rows_disagree_on_genotype", str(caught.exception))
+
+    def test_hg01883_variants_inside_the_stretch_stay_homozygous(self):
+        genotypes, groups, _ = self.run_rows(
+            HG01883, small_rows=HG01883_SMALL_ROWS
+        )
+        bg = groups["RHD"]
+        self.assertEqual(bg.exchange_tokens, frozenset(SIXTEEN_KB_PAIR))
+        for token in INSIDE_THE_REPLACED_STRETCH:
+            with self.subTest(token=token):
+                self.assertEqual(bg.variant_pool[token], Zygosity.HOM)
+        for token in SIXTEEN_KB_PAIR:
+            with self.subTest(token=token):
+                self.assertEqual(bg.variant_pool[token], Zygosity.HET)
+        self.assertEqual(genotypes["RHD"], "RHD*01N.07/RHD*03.01")
+
+    def test_a_sample_with_no_exchange_carries_no_exchange_tokens(self):
+        _, groups, _ = self.run_rows(NA19137)
+        self.assertEqual(groups["RHD"].exchange_tokens, frozenset())
+
+
+# HG01883's ordinary rows in RHD, all written 1/1 in its file. The last three lie
+# inside the stretch the 16 kb exchange replaces.
+HG01883_SMALL_ROWS = [
+    (25284610, "G", "T", "1/1"),
+    (25290715, "C", "T", "1/1"),
+    (25290760, "A", "C", "1/1"),
+    (25301061, "C", "G", "1/1"),
+    (25301552, "T", "G", "1/1"),
+    (25303339, "G", "A", "1/1"),
+]
+INSIDE_THE_REPLACED_STRETCH = (
+    "1:25301061_C_G",
+    "1:25301552_T_G",
+    "1:25303339_G_A",
+)
+SEVENTY_KB_DELETION = "1:25272547_DEL_59419"
+
+
+class TestAnExchangeIsNotADeletion(unittest.TestCase):
+    """The stretch an exchange replaces is not removed.
+
+    The deletion token of an exchange is passed by wherever a deletion is acted
+    on: variants inside the stretch keep the copies their rows state, and no
+    phase is inferred from or for the token.
+    """
+
+    def test_variants_inside_the_replaced_stretch_keep_their_copies(self):
+        pool = {
+            SIXTEEN_KB_PAIR[0]: Zygosity.HET,
+            SIXTEEN_KB_PAIR[1]: Zygosity.HET,
+            **{token: Zygosity.HOM for token in INSIDE_THE_REPLACED_STRETCH},
+        }
+        self.assertEqual(
+            _modify_variant_pool_with_large_indel(
+                pool, "HG01883", "RHD", exchange_tokens=frozenset(SIXTEEN_KB_PAIR)
+            ),
+            {},
+        )
+
+    def test_the_same_token_from_a_row_of_its_own_is_a_deletion(self):
+        pool = {
+            SIXTEEN_KB_PAIR[0]: Zygosity.HET,
+            **{token: Zygosity.HOM for token in INSIDE_THE_REPLACED_STRETCH},
+        }
+        changed = _modify_variant_pool_with_large_indel(pool, "a_sample", "RHD")
+        for token in INSIDE_THE_REPLACED_STRETCH:
+            with self.subTest(token=token):
+                self.assertEqual(changed[token], Zygosity.HEM)
+
+    def test_hg03198_a_deletion_on_one_chromosome_still_acts(self):
+        # The 70 kb deletion (0|1) and the exchange (1/1). Only the deletion
+        # takes a copy of what lies inside it.
+        pool = {
+            SEVENTY_KB_DELETION: Zygosity.HET,
+            SIXTEEN_KB_PAIR[0]: Zygosity.HOM,
+            SIXTEEN_KB_PAIR[1]: Zygosity.HOM,
+            "1:25317062_T_C": Zygosity.HOM,
+        }
+        changed = _modify_variant_pool_with_large_indel(
+            pool, "HG03198", "RHD", exchange_tokens=frozenset(SIXTEEN_KB_PAIR)
+        )
+        self.assertEqual(changed["1:25317062_T_C"], Zygosity.HEM)
+        self.assertEqual(changed[SIXTEEN_KB_PAIR[0]], Zygosity.HEM)
+        self.assertEqual(changed[SEVENTY_KB_DELETION], Zygosity.HET)
+
+    def phased_group(self, exchange_tokens):
+        return BloodGroup(
+            type="RHD",
+            alleles={AlleleState.RAW: []},
+            sample="a_sample",
+            variant_pool={
+                SIXTEEN_KB_PAIR[0]: Zygosity.HET,
+                "1:25301061_C_G": Zygosity.HET,
+            },
+            variant_pool_phase={
+                SIXTEEN_KB_PAIR[0]: "0/1",
+                "1:25301061_C_G": "1|0",
+            },
+            variant_pool_phase_set={
+                SIXTEEN_KB_PAIR[0]: ".",
+                "1:25301061_C_G": "25112958",
+            },
+            exchange_tokens=exchange_tokens,
+        )
+
+    def test_no_phase_is_inferred_for_an_exchange(self):
+        bg = modify_phase_of_large_indel(
+            {"RHD": self.phased_group(frozenset(SIXTEEN_KB_PAIR))}, phased=True
+        )["RHD"]
+        self.assertEqual(bg.variant_pool_phase[SIXTEEN_KB_PAIR[0]], "0/1")
+        self.assertEqual(bg.variant_pool_phase_set[SIXTEEN_KB_PAIR[0]], ".")
+
+    def test_phase_is_inferred_for_the_same_token_from_a_row_of_its_own(self):
+        bg = modify_phase_of_large_indel(
+            {"RHD": self.phased_group(frozenset())}, phased=True
+        )["RHD"]
+        self.assertEqual(bg.variant_pool_phase[SIXTEEN_KB_PAIR[0]], "0|1")
+        self.assertEqual(bg.variant_pool_phase_set[SIXTEEN_KB_PAIR[0]], "25112958")
+
+    def test_blood_groups_carry_the_exchange_tokens(self):
+        made = make_blood_groups({"RHD": []}, "a_sample", frozenset(SIXTEEN_KB_PAIR))
+        self.assertEqual(made["RHD"].exchange_tokens, frozenset(SIXTEEN_KB_PAIR))
+        self.assertEqual(
+            make_blood_groups({"RHD": []}, "a_sample")["RHD"].exchange_tokens,
+            frozenset(),
+        )
 
 
 if __name__ == "__main__":

@@ -130,9 +130,12 @@ the recorded lines where the pair has them, otherwise by a best guess, the codin
 exons replaced and the coding exons given, with no test of length. Both tokens of
 the pair are then entered with one genotype, or neither is. Rows that call different
 alleles are refused; the phase is kept only where every row of the exchange is
-phased alike in one phase set; and the FILTER is `PASS` only when every row is. With
-`--debug`, every exchange built and every junction left unpaired is recorded, matched
-or not.
+phased alike in one phase set; and the FILTER is `PASS` only when every row is. The
+stretch an exchange replaces is not treated as deleted, although one of its two
+tokens is written as a deletion: a variant inside the stretch keeps the copies its
+own row states, and no phase is inferred for the exchange from the variants inside
+it. With `--debug`, every exchange built and every junction left unpaired is
+recorded, matched or not.
 
 ### FILTER and missing data
 

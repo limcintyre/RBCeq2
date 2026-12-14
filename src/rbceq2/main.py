@@ -619,6 +619,9 @@ def find_hits(
     best = select_best_per_vcf(matches)
     var_map = {}
     selected_sv_filters: dict[str, str] = {}
+    # Tokens entered through an exchange. The stretch an exchange replaces is not
+    # deleted, so the deletion steps pass these by.
+    exchange_tokens: set[str] = set()
 
     if best:
         for match in best:
@@ -661,6 +664,7 @@ def find_hits(
                 )
                 continue
             enter_exchange(exchange_match, vcf.variants, selected_sv_filters, var_map)
+            exchange_tokens.update(exchange_match.pair.tokens)
             logger.debug(
                 f"Selected SV evidence: sample={vcf.sample} "
                 f"database={'+'.join(exchange_match.pair.tokens)} "
@@ -686,7 +690,7 @@ def find_hits(
         gene_absent_subtypes=db.gene_absent_subtypes,
     )
     res = dp.raw_results(db, vcf, excluded, var_map, matches)
-    res = dp.make_blood_groups(res, vcf.sample)
+    res = dp.make_blood_groups(res, vcf.sample, frozenset(exchange_tokens))
     # The unused-variant collector feeds the debug trace and the optional
     # unused-variants table. It writes only the unused pools, which no inference
     # stage reads, so switching it on cannot change a result.
