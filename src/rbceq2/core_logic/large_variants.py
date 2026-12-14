@@ -1888,8 +1888,10 @@ class Junction:
         rows (tuple[SvEvent, ...]): The row, or the two mate rows, in file
             order. Each keeps its own genotype and FILTER; none is chosen here.
             With two rows each end is the one its own row writes.
-        event_ids (tuple[str, ...]): The EVENT ids the rows carry, in file
-            order. The caller's grouping, carried as written; it decides nothing.
+        event_ids (tuple[str, ...]): The EVENT ids the rows carry, each once,
+            in file order. The grouping the file states. It does not decide
+            which rows are one junction; ``assemble_exchanges`` pairs
+            junctions that share one.
     """
 
     first: JunctionEnd
@@ -1919,13 +1921,17 @@ def _stated_homology(event: SvEvent) -> int:
 
 
 def _junction(ends: Iterable[JunctionEnd], rows: tuple[SvEvent, ...]) -> Junction:
-    """Build a junction with its ends in order and its rows' EVENT ids."""
+    """Build a junction with its ends in order and its rows' EVENT ids.
+
+    A row may carry several ids, written with commas between them; each is
+    kept as an id of its own.
+    """
     first, second = sorted(ends)
     event_ids: list[str] = []
     for row in rows:
-        event_id = row.info.get("EVENT", "")
-        if event_id and event_id != "." and event_id not in event_ids:
-            event_ids.append(event_id)
+        for event_id in row.info.get("EVENT", "").split(","):
+            if event_id and event_id != "." and event_id not in event_ids:
+                event_ids.append(event_id)
     return Junction(first, second, rows, tuple(event_ids))
 
 
@@ -2014,6 +2020,564 @@ def junctions_of_rows(rows: Iterable[SvEvent]) -> list[Junction]:
         elif other > index:
             found.append(_junction((own, stated[other][1]), (row, stated[other][0])))
     return found
+
+
+# ---- exchanges: two junctions between two genes that face each other ----
+#
+# Where two near-identical genes lie on opposite strands, a stretch of one that
+# is replaced by the facing stretch of the other is written as two junctions
+# between them: one where the receiving gene stops and the other begins, which
+# keeps the left of both positions, and one where the receiving gene resumes,
+# which keeps the right of both. The lower gene receives when the junction that
+# keeps the left is below the one that keeps the right in the lower gene and
+# above it in the upper gene; the upper gene receives the other way round.
+#
+# Junctions are made into exchanges as follows. Distance decides nothing.
+#
+#   1. An exchange is two joins between the two genes, one of each kind.
+#   2. A chain is read as one join: two junctions with at most
+#      EXCHANGE_MARGIN_BP of one gene's sequence between an end that keeps its
+#      right and an end that keeps its left. The join is between their other
+#      ends.
+#   3. Junctions that keep the same sides and whose ends are both within
+#      EXCHANGE_MARGIN_BP state one join and are read once.
+#   4. Joins that fit an observed exchange (a pair of forms of kind
+#      EXCHANGE_FORM_KIND) are paired first, where each fits it with one
+#      partner only.
+#   5. Then joins that share an EVENT id are paired. Of the rest, a join is
+#      paired only when it has one possible partner and that partner has only
+#      it; otherwise it is paired with none.
+#   6. A join is one edge of one exchange, except that joins sharing an EVENT
+#      id may make two exchanges that lie on opposite sides of one join. Where
+#      a join has two partners on the same side, none of the joins connected
+#      to it through such pairs is paired.
+
+EXCHANGE_MARGIN_BP = FORM_MARGIN_BP
+PAIRED_AS_OBSERVED = "observed"
+PAIRED_BY_ID = "same_id"
+PAIRED_BY_ID_SHARED = "same_id,shared_junction"
+PAIRED_NO_CHOICE = "no_choice"
+
+
+@dataclass(slots=True, frozen=True)
+class FacingGenes:
+    """Two genes on one chromosome that lie on opposite strands, and their ground.
+
+    A gene's ground is the stretch a junction end must lie in to count as that
+    gene's. It runs from the gene's first coding base to its last, and beyond
+    each by half the distance between the two genes' coding bases, so the two
+    grounds meet half-way between the genes.
+
+    Attributes:
+        chrom (str): Chromosome name (no ``chr`` prefix).
+        lower (str): Name of the gene at the lower positions.
+        upper (str): Name of the other gene.
+        lower_ground (tuple[int, int]): First and last base of the lower
+            gene's ground.
+        upper_ground (tuple[int, int]): First and last base of the upper
+            gene's ground.
+    """
+
+    chrom: str
+    lower: str
+    upper: str
+    lower_ground: tuple[int, int]
+    upper_ground: tuple[int, int]
+
+    def gene_at(self, chrom: str, pos: int) -> str:
+        """Give the gene whose ground a position lies in, or '' for neither."""
+        if _without_chr(chrom) != self.chrom:
+            return ""
+        if self.lower_ground[0] <= pos <= self.lower_ground[1]:
+            return self.lower
+        if self.upper_ground[0] <= pos <= self.upper_ground[1]:
+            return self.upper
+        return ""
+
+
+def facing_genes(exons: CodingExons, gene_a: str, gene_b: str) -> FacingGenes:
+    """Give two genes of the exon table as a facing pair, with their ground.
+
+    Args:
+        exons (CodingExons): The coding exons of the build in use.
+        gene_a (str): One gene.
+        gene_b (str): The other gene.
+
+    Returns:
+        FacingGenes: The pair, the lower gene first.
+
+    Raises:
+        ValueError: If a gene is not in the table or has fewer than two coding
+            exons; the genes are on different chromosomes; their coding bases
+            overlap; or their exons are numbered in the same direction, which
+            means they do not lie on opposite strands.
+
+    Example:
+        >>> exons = CodingExons("GRCh38", [
+        ...     CodingExon("1", 1000, 1100, "LOW", 1),
+        ...     CodingExon("1", 3000, 3100, "LOW", 2),
+        ...     CodingExon("1", 5101, 5200, "HIGH", 2),
+        ...     CodingExon("1", 7000, 7100, "HIGH", 1),
+        ... ])
+        >>> pair = facing_genes(exons, "HIGH", "LOW")
+        >>> pair.lower, pair.lower_ground, pair.upper, pair.upper_ground
+        ('LOW', (0, 4100), 'HIGH', (4101, 8100))
+        >>> pair.gene_at("chr1", 4100), pair.gene_at("1", 4101), pair.gene_at("1", 9000)
+        ('LOW', 'HIGH', '')
+    """
+    found: dict[str, list[CodingExon]] = {gene_a: [], gene_b: []}
+    for chrom_exons in exons._by_chrom.values():
+        for exon in chrom_exons:
+            if exon.gene in found:
+                found[exon.gene].append(exon)
+    for gene, held in found.items():
+        if len(held) < 2:
+            raise ValueError(
+                f"{gene} has {len(held)} coding exons in the exon table; a facing "
+                "pair needs two or more of each gene"
+            )
+    if gene_a == gene_b or found[gene_a][0].chrom != found[gene_b][0].chrom:
+        raise ValueError(f"{gene_a} and {gene_b} are not two genes of one chromosome")
+
+    def numbered_upward(held: list[CodingExon]) -> bool:
+        return held[0].number < held[-1].number
+
+    lower, upper = sorted((gene_a, gene_b), key=lambda gene: found[gene][0].start)
+    lower_first, lower_last = found[lower][0].start, max(e.end for e in found[lower])
+    upper_first, upper_last = found[upper][0].start, max(e.end for e in found[upper])
+    if upper_first <= lower_last:
+        raise ValueError(f"the coding bases of {lower} and {upper} overlap")
+    if numbered_upward(found[lower]) == numbered_upward(found[upper]):
+        raise ValueError(f"{lower} and {upper} do not lie on opposite strands")
+    reach = (upper_first - lower_last - 1) // 2
+    return FacingGenes(
+        chrom=found[lower][0].chrom,
+        lower=lower,
+        upper=upper,
+        lower_ground=(lower_first - reach, lower_last + reach),
+        upper_ground=(lower_last + reach + 1, upper_last + reach),
+    )
+
+
+@dataclass(slots=True, frozen=True)
+class JoinBetweenGenes:
+    """One join between two facing genes, as one junction or more state it.
+
+    Attributes:
+        lower (JunctionEnd): The end in the lower gene's ground.
+        upper (JunctionEnd): The end in the upper gene's ground. Both ends
+            keep the same side.
+        junctions (tuple[Junction, ...]): Every junction that states the join,
+            in the order the reader gave them: the two junctions of a chain,
+            and every further statement of the same join.
+        stated (int): How many times the join is stated: 1, or more where a
+            chain and a direct junction, or two junctions, state it.
+        chain (tuple[int, int] | None): For a join first read from a chain,
+            the two positions the chain's stretch of sequence lies between.
+    """
+
+    lower: JunctionEnd
+    upper: JunctionEnd
+    junctions: tuple[Junction, ...]
+    stated: int = 1
+    chain: tuple[int, int] | None = None
+
+    @property
+    def side(self) -> str:
+        """The side both ends keep."""
+        return self.lower.side
+
+    @property
+    def event_ids(self) -> tuple[str, ...]:
+        """The EVENT ids of the junctions, each once, in order."""
+        found: list[str] = []
+        for junction in self.junctions:
+            for event_id in junction.event_ids:
+                if event_id not in found:
+                    found.append(event_id)
+        return tuple(found)
+
+
+def joins_between(
+    junctions: Iterable[Junction], genes: FacingGenes
+) -> list[JoinBetweenGenes]:
+    """Read junctions as the joins they state between two facing genes.
+
+    Points 2 and 3 of the rule above. Only junctions with both ends in the
+    ground of the two genes are read.
+
+    - A junction with one end in each gene's ground, both keeping the same
+      side, is a join.
+    - A chain is a join: an end of one junction that keeps its right and an
+      end of another that keeps its left, in the ground of one gene, with at
+      most ``EXCHANGE_MARGIN_BP`` between them. The join is between the two
+      other ends.
+    - Joins that keep the same side and whose ends are both within
+      ``EXCHANGE_MARGIN_BP`` are one join. Its ends are those of the first, with
+      a direct junction before a chain and then in order of position.
+
+    Args:
+        junctions (Iterable[Junction]): Junctions of one file, as
+            ``junctions_of_rows`` gives them.
+        genes (FacingGenes): The two genes.
+
+    Returns:
+        list[JoinBetweenGenes]: The joins, direct junctions before chains and
+        then in order of position.
+    """
+    held = [
+        junction
+        for junction in junctions
+        if genes.gene_at(junction.first.chrom, junction.first.pos)
+        and genes.gene_at(junction.second.chrom, junction.second.pos)
+    ]
+    # (is a chain, ends in order, indices of the junctions, the chain's stretch)
+    read: list[
+        tuple[bool, tuple[JunctionEnd, JunctionEnd], tuple[int, ...], tuple[int, int] | None]
+    ] = [(False, junction.ends, (index,), None) for index, junction in enumerate(held)]
+    for index, junction in enumerate(held):
+        for which, end in enumerate(junction.ends):
+            if end.side != KEEPS_RIGHT:
+                continue
+            for other_index, other in enumerate(held):
+                if other_index == index:
+                    continue
+                for other_which, other_end in enumerate(other.ends):
+                    if (
+                        other_end.side != KEEPS_LEFT
+                        or not 0 <= other_end.pos - end.pos <= EXCHANGE_MARGIN_BP
+                        or genes.gene_at(end.chrom, end.pos)
+                        != genes.gene_at(other_end.chrom, other_end.pos)
+                    ):
+                        continue
+                    outer = (junction.ends[1 - which], other.ends[1 - other_which])
+                    first, second = sorted(outer)
+                    read.append(
+                        (
+                            True,
+                            (first, second),
+                            tuple(sorted((index, other_index))),
+                            (end.pos, other_end.pos),
+                        )
+                    )
+
+    between = sorted(
+        item
+        for item in read
+        if item[1][0].side == item[1][1].side
+        and genes.gene_at(item[1][0].chrom, item[1][0].pos) == genes.lower
+        and genes.gene_at(item[1][1].chrom, item[1][1].pos) == genes.upper
+    )
+    kept: list[list] = []  # [lower end, upper end, indices, times stated, stretch]
+    for _is_chain, (lower, upper), members, stretch in between:
+        for join in kept:
+            if (
+                join[0].side == lower.side
+                and abs(join[0].pos - lower.pos) <= EXCHANGE_MARGIN_BP
+                and abs(join[1].pos - upper.pos) <= EXCHANGE_MARGIN_BP
+            ):
+                join[2].update(members)
+                join[3] += 1
+                break
+        else:
+            kept.append([lower, upper, set(members), 1, stretch])
+    return [
+        JoinBetweenGenes(
+            lower=lower,
+            upper=upper,
+            junctions=tuple(held[index] for index in sorted(members)),
+            stated=stated,
+            chain=stretch,
+        )
+        for lower, upper, members, stated, stretch in kept
+    ]
+
+
+@dataclass(slots=True, frozen=True)
+class Exchange:
+    """A stretch of one gene replaced by the facing stretch of the other.
+
+    The four positions are those of the two joins, as the rows write them. The
+    stretch replaced is the bases strictly between its two positions; the
+    stretch given runs from its first position to its last, both included.
+
+    Attributes:
+        chrom (str): Chromosome name (no ``chr`` prefix).
+        receives (str): The gene that holds the exchange.
+        gives (str): The gene whose stretch it now carries.
+        replaced_start (int): Where the receiving gene stops.
+        replaced_end (int): Where the receiving gene resumes.
+        given_start (int): Lower position of the stretch given.
+        given_end (int): Upper position of the stretch given.
+        keeps_left (JoinBetweenGenes): The join that keeps the left of both
+            positions.
+        keeps_right (JoinBetweenGenes): The join that keeps the right of both.
+        paired_by (str): Why the two joins are one exchange: one of
+            ``PAIRED_AS_OBSERVED``, ``PAIRED_BY_ID``, ``PAIRED_BY_ID_SHARED``
+            and ``PAIRED_NO_CHOICE``.
+    """
+
+    chrom: str
+    receives: str
+    gives: str
+    replaced_start: int
+    replaced_end: int
+    given_start: int
+    given_end: int
+    keeps_left: JoinBetweenGenes
+    keeps_right: JoinBetweenGenes
+    paired_by: str = ""
+
+    @property
+    def replaced(self) -> tuple[int, int]:
+        """First and last base of the stretch replaced."""
+        return (self.replaced_start + 1, self.replaced_end - 1)
+
+    @property
+    def given(self) -> tuple[int, int]:
+        """First and last base of the stretch given."""
+        return (self.given_start, self.given_end)
+
+    @property
+    def junctions(self) -> tuple[Junction, ...]:
+        """Every junction of both joins, each once."""
+        found = list(self.keeps_left.junctions)
+        for junction in self.keeps_right.junctions:
+            if not any(junction is held for held in found):
+                found.append(junction)
+        return tuple(found)
+
+
+def exchange_of_joins(
+    keeps_left: JoinBetweenGenes, keeps_right: JoinBetweenGenes, genes: FacingGenes
+) -> Exchange | None:
+    """Give the exchange two joins state, if they state one.
+
+    Point 1 of the rule above. The lower gene receives when the join that
+    keeps the left is below the other in the lower gene and above it in the
+    upper gene; the upper gene receives the other way round. Both stretches
+    must hold at least one base.
+
+    Args:
+        keeps_left (JoinBetweenGenes): A join that keeps the left of its ends.
+        keeps_right (JoinBetweenGenes): A join that keeps the right.
+        genes (FacingGenes): The two genes.
+
+    Returns:
+        Exchange | None: The exchange, not yet paired by anything; None when
+        the two joins do not state one.
+    """
+    if keeps_left.side != KEEPS_LEFT or keeps_right.side != KEEPS_RIGHT:
+        return None
+    left_low, left_high = keeps_left.lower.pos, keeps_left.upper.pos
+    right_low, right_high = keeps_right.lower.pos, keeps_right.upper.pos
+    if left_low < right_low and left_high > right_high:
+        receives, gives = genes.lower, genes.upper
+        replaced, given = (left_low, right_low), (right_high, left_high)
+    elif left_low > right_low and left_high < right_high:
+        receives, gives = genes.upper, genes.lower
+        replaced, given = (left_high, right_high), (right_low, left_low)
+    else:
+        return None
+    if replaced[1] - replaced[0] < 2:
+        return None
+    return Exchange(
+        chrom=genes.chrom,
+        receives=receives,
+        gives=gives,
+        replaced_start=replaced[0],
+        replaced_end=replaced[1],
+        given_start=given[0],
+        given_end=given[1],
+        keeps_left=keeps_left,
+        keeps_right=keeps_right,
+    )
+
+
+def fits_exchange_forms(
+    exchange: Exchange, replaced_form: SvForm, given_form: SvForm
+) -> bool:
+    """Decide whether an exchange is the one two forms record.
+
+    The exchange fits when the two positions of its stretch replaced, and
+    their difference, are inside the ranges of the first form, and those of
+    its stretch given are inside the ranges of the second, each widened by
+    ``FORM_MARGIN_BP`` at both ends. Both forms must be of kind
+    ``EXCHANGE_FORM_KIND`` and on the exchange's chromosome.
+
+    Args:
+        exchange (Exchange): The exchange.
+        replaced_form (SvForm): The form of the stretch replaced.
+        given_form (SvForm): The form of the stretch given.
+
+    Returns:
+        bool: True if it fits both.
+    """
+    stretches = (
+        (replaced_form, exchange.replaced_start, exchange.replaced_end),
+        (given_form, exchange.given_start, exchange.given_end),
+    )
+    return all(
+        form.row_kind == EXCHANGE_FORM_KIND
+        and form.chrom == exchange.chrom
+        and _inside_widened(start, form.start_low, form.start_high)
+        and _inside_widened(end, form.end_low, form.end_high)
+        and _inside_widened(end - start, form.length_low, form.length_high)
+        for form, start, end in stretches
+    )
+
+
+@dataclass(slots=True, frozen=True)
+class ExchangeAssembly:
+    """What the junctions of one file make between two facing genes.
+
+    Attributes:
+        exchanges (tuple[Exchange, ...]): The exchanges built, in order of
+            position in the lower gene.
+        unpaired (tuple[tuple[JoinBetweenGenes, tuple[JoinBetweenGenes, ...]], ...]):
+            Every join that is in no exchange, with the joins it could have
+            been paired with (none for a join that fits no other).
+    """
+
+    exchanges: tuple[Exchange, ...]
+    unpaired: tuple[tuple[JoinBetweenGenes, tuple[JoinBetweenGenes, ...]], ...]
+
+
+def assemble_exchanges(
+    junctions: Iterable[Junction],
+    genes: FacingGenes,
+    observed: Iterable[tuple[SvForm, SvForm]] = (),
+) -> ExchangeAssembly:
+    """Make the junctions of one file into exchanges between two facing genes.
+
+    The rule above, points 1 to 6. Nothing is matched to a definition here,
+    and no genotype, FILTER, support or quality figure of a row is read.
+
+    Args:
+        junctions (Iterable[Junction]): Junctions of one file, as
+            ``junctions_of_rows`` gives them.
+        genes (FacingGenes): The two genes.
+        observed (Iterable[tuple[SvForm, SvForm]]): The observed exchanges of
+            the two genes: for each, the form of the stretch replaced and the
+            form of the stretch given. Empty to pair nothing as observed.
+
+    Returns:
+        ExchangeAssembly: The exchanges built and the joins left unpaired.
+    """
+    joins = joins_between(junctions, genes)
+    recorded = tuple(observed)
+    lefts = [index for index, join in enumerate(joins) if join.side == KEEPS_LEFT]
+    rights = [index for index, join in enumerate(joins) if join.side == KEEPS_RIGHT]
+
+    # Every pair of joins that states an exchange: (left, right, exchange).
+    options: list[tuple[int, int, Exchange]] = []
+    for left in lefts:
+        for right in rights:
+            if any(
+                one is other
+                for one in joins[left].junctions
+                for other in joins[right].junctions
+            ):
+                continue
+            exchange = exchange_of_joins(joins[left], joins[right], genes)
+            if exchange is not None:
+                options.append((left, right, exchange))
+
+    built: list[Exchange] = []
+    serves: dict[int, set[str]] = defaultdict(set)  # join -> genes it has an exchange in
+
+    def build(left: int, right: int, exchange: Exchange, paired_by: str) -> None:
+        serves[left].add(exchange.receives)
+        serves[right].add(exchange.receives)
+        built.append(
+            Exchange(
+                chrom=exchange.chrom,
+                receives=exchange.receives,
+                gives=exchange.gives,
+                replaced_start=exchange.replaced_start,
+                replaced_end=exchange.replaced_end,
+                given_start=exchange.given_start,
+                given_end=exchange.given_end,
+                keeps_left=exchange.keeps_left,
+                keeps_right=exchange.keeps_right,
+                paired_by=paired_by,
+            )
+        )
+
+    # Point 4: an observed exchange first. A join that fits one with two
+    # partners is paired with neither here; the nearer is not taken.
+    fitting = [
+        option
+        for option in options
+        if any(fits_exchange_forms(option[2], *forms) for forms in recorded)
+    ]
+    for left, right, exchange in fitting:
+        if (
+            sum(1 for other in fitting if other[0] == left) == 1
+            and sum(1 for other in fitting if other[1] == right) == 1
+        ):
+            build(left, right, exchange, PAIRED_AS_OBSERVED)
+
+    # Points 5 and 6: joins that share an EVENT id. A join may have one
+    # exchange on each side of it; a group of joins in which one has two
+    # partners on the same side is not paired at all.
+    same_id = [
+        (left, right, exchange)
+        for left, right, exchange in options
+        if set(joins[left].event_ids) & set(joins[right].event_ids)
+        and exchange.receives not in serves[left]
+        and exchange.receives not in serves[right]
+    ]
+    group_of: dict[int, int] = {}
+
+    def root(join: int) -> int:
+        group_of.setdefault(join, join)
+        while group_of[join] != join:
+            group_of[join] = group_of[group_of[join]]
+            join = group_of[join]
+        return join
+
+    for left, right, _exchange in same_id:
+        group_of[root(left)] = root(right)
+    groups: dict[int, list[tuple[int, int, Exchange]]] = defaultdict(list)
+    for option in same_id:
+        groups[root(option[0])].append(option)
+    for group in groups.values():
+        partners: dict[tuple[int, str], int] = defaultdict(int)
+        for left, right, exchange in group:
+            partners[(left, exchange.receives)] += 1
+            partners[(right, exchange.receives)] += 1
+        if max(partners.values()) > 1:
+            continue
+        for left, right, exchange in group:
+            shared = bool(serves[left] or serves[right]) or len(group) > 1
+            build(left, right, exchange, PAIRED_BY_ID_SHARED if shared else PAIRED_BY_ID)
+
+    # Point 5, the rest: only where there is no choice.
+    rest = [
+        option for option in options if not serves[option[0]] and not serves[option[1]]
+    ]
+    for left, right, exchange in rest:
+        if (
+            sum(1 for other in rest if other[0] == left) == 1
+            and sum(1 for other in rest if other[1] == right) == 1
+        ):
+            build(left, right, exchange, PAIRED_NO_CHOICE)
+
+    unpaired = []
+    for index, join in enumerate(joins):
+        if serves[index]:
+            continue
+        could = [
+            joins[right if left == index else left]
+            for left, right, _exchange in options
+            if index in (left, right)
+        ]
+        unpaired.append((join, tuple(could)))
+    built.sort(
+        key=lambda e: (e.keeps_left.lower, e.keeps_right.lower, e.receives)
+    )
+    return ExchangeAssembly(exchanges=tuple(built), unpaired=tuple(unpaired))
 
 
 def _get_svlen_from_info(info: dict[str, str]) -> int:
