@@ -3523,8 +3523,13 @@ class LossAndGainMatch:
         )
 
 
-def describe_depth_row(event: "SvEvent") -> str:
+def describe_depth_row(event: "SvEvent", held: Iterable[CodingExon] = ()) -> str:
     """Write a loss or gain row for the debug record: its stretch and what it states.
+
+    Args:
+        event (SvEvent): The row.
+        held (Iterable[CodingExon]): The coding exons the row holds, to be
+            written with it; none are written where none are given.
 
     Example:
         >>> loss = SvEvent(
@@ -3534,11 +3539,15 @@ def describe_depth_row(event: "SvEvent") -> str:
         ... )
         >>> describe_depth_row(loss)
         'loss=1:25294315-25310557(GT=0/1,CN=1)'
+        >>> describe_depth_row(loss, [CodingExon("1", 25300946, 25301093, "RHD", 4)])
+        'loss=1:25294315-25310557(RHD:4,GT=0/1,CN=1)'
     """
     values = _sample_values(event)
+    exons = describe_exons(held)
     return (
         f"{depth_direction(event) or event.svtype}={event.chrom}:{event.pos}-"
-        f"{event.end}(GT={values.get('GT', '.')},CN={values.get('CN', '.')})"
+        f"{event.end}({exons + ',' if exons else ''}"
+        f"GT={values.get('GT', '.')},CN={values.get('CN', '.')})"
     )
 
 

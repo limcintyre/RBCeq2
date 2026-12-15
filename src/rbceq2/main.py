@@ -62,15 +62,20 @@ from rbceq2.IO.vcf import (
 
 from rbceq2.core_logic.large_variants import (
     ExchangeMatch,
+    LossAndGainMatch,
     SvReader,
     claim_of,
+    describe_depth_row,
     describe_exons,
     describe_join,
     exchanges_of_file,
+    filter_of_rows,
     genotype_of_gain,
     load_coding_exons,
     load_db_defs,
     load_forms,
+    losses_and_gains_of_file,
+    pair_defs,
     read_windows,
     SvMatcher,
     select_best_per_vcf,
@@ -514,16 +519,18 @@ def format_called_phenotypes(
 
 
 def enter_exchange(
-    match: ExchangeMatch,
+    match: ExchangeMatch | LossAndGainMatch,
     variants: dict[str, dict[str, str]],
     selected_sv_filters: dict[str, str],
     var_map: dict[str, str],
 ) -> None:
     """Enter both tokens of a matched exchange as the sample's variants.
 
-    Both tokens get the exchange's one genotype, phase set and FILTER. Each
-    gets as its source the two junction positions of its own stretch
-    (``ExchangeMatch.variants``). Either both are entered or neither.
+    The exchange is one assembled from junctions or one read from a loss and
+    a gain measured from depth. Both tokens get its one genotype, phase set
+    and FILTER. Each gets as its source the two junction positions of its own
+    stretch (``ExchangeMatch.variants``) or its own row
+    (``LossAndGainMatch.variants``). Either both are entered or neither.
 
     A token of the pair may already hold a single row that was matched to it.
     Where that row calls the same alleles and carries the same FILTER values
@@ -531,7 +538,7 @@ def enter_exchange(
     states two different things for one token and the sample is refused.
 
     Args:
-        match (ExchangeMatch): The matched exchange.
+        match (ExchangeMatch | LossAndGainMatch): The matched exchange.
         variants (dict[str, dict[str, str]]): The sample's variants by token,
             each with its sample fields. Changed in place.
         selected_sv_filters (dict[str, str]): FILTER of the selected
@@ -624,6 +631,8 @@ def find_hits(
     # Tokens entered through an exchange. The stretch an exchange replaces is not
     # deleted, so the deletion steps pass these by.
     exchange_tokens: set[str] = set()
+    # The exchanges entered from junctions, by the two tokens of their pair.
+    from_junctions: dict[tuple[str, str], ExchangeMatch] = {}
 
     if best:
         for match in best:
@@ -681,6 +690,7 @@ def find_hits(
                 continue
             enter_exchange(exchange_match, vcf.variants, selected_sv_filters, var_map)
             exchange_tokens.update(exchange_match.pair.tokens)
+            from_junctions[exchange_match.pair.tokens] = exchange_match
             logger.debug(
                 f"Selected SV evidence: sample={vcf.sample} "
                 f"database={'+'.join(exchange_match.pair.tokens)} "
@@ -697,6 +707,69 @@ def find_hits(
                 f"{';'.join(describe_join(other) for other in could) or 'none'}"
             )
 
+    # A stretch of one gene replaced by a stretch of another, read from depth:
+    # a loss and a gain with no junction. Depth rows and junctions are each
+    # read on their own; neither completes the other. Every match, every match
+    # set aside and every loss and gain that match nothing is written to the
+    # debug record.
+    depth_pairs = losses_and_gains_of_file(
+        pair_defs(db_defs, matcher.exons), events, matcher.exons
+    )
+
+    def alleles_called(genotype: str) -> list[str]:
+        return sorted(genotype.replace("|", "/").split("/"))
+
+    for depth_match in depth_pairs.matches:
+        tokens = depth_match.pair.tokens
+        stated = (
+            f"sample={vcf.sample} database={'+'.join(tokens)} "
+            f"source=depth {depth_match.source} "
+            f"copies_lost={depth_match.copies[0]} "
+            f"copies_gained={depth_match.copies[1]} GT={depth_match.genotype} "
+            f"PS={depth_match.phase_set} FILTER={depth_match.filter_value} "
+            f"matched_by={depth_match.matched_by}"
+        )
+        entered = from_junctions.get(tokens)
+        if entered is not None:
+            # The file names the pair both ways. It is entered once, from the
+            # junctions, where the two state the same copies.
+            if alleles_called(entered.genotype) != alleles_called(
+                depth_match.genotype
+            ):
+                raise BeyondLogicError(
+                    f"Junctions and a loss and gain are both matched to "
+                    f"{'+'.join(tokens)} and state different genotypes: "
+                    f"junctions {entered.source} GT={entered.genotype}; "
+                    f"{depth_match.source} GT={depth_match.genotype}",
+                    raised_by="find_hits/junctions_and_depth_for_one_pair",
+                )
+            logger.debug(
+                f"SV loss and gain agree with the exchange entered from "
+                f"junctions: {stated}"
+            )
+            continue
+        enter_exchange(depth_match, vcf.variants, selected_sv_filters, var_map)
+        exchange_tokens.update(tokens)
+        logger.debug(f"Selected SV evidence: {stated}")
+    for depth_match in depth_pairs.set_aside:
+        logger.debug(
+            f"SV loss and gain not entered, a row is in more than one match: "
+            f"sample={vcf.sample} "
+            f"database={'+'.join(depth_match.pair.tokens)} "
+            f"source=depth {depth_match.source} "
+            f"matched_by={depth_match.matched_by}"
+        )
+    for lost, gained in depth_pairs.unmatched:
+        held = [
+            matcher.exons.touched(row.chrom, row.pos + 1, row.end)
+            for row in (lost, gained)
+        ]
+        logger.debug(
+            f"SV loss and gain matched to no definition: sample={vcf.sample} "
+            f"{describe_depth_row(lost, held[0])} "
+            f"{describe_depth_row(gained, held[1])} "
+            f"FILTER={filter_of_rows((lost, gained))}"
+        )
     no_data_loci = dp.explicit_no_data_loci(vcf)
     strict_reference_fallback = partial(
         dp.reference_fallback_blocked_by_no_data,
