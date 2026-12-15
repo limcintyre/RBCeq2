@@ -67,6 +67,7 @@ from rbceq2.core_logic.large_variants import (
     describe_exons,
     describe_join,
     exchanges_of_file,
+    genotype_of_gain,
     load_coding_exons,
     load_db_defs,
     load_forms,
@@ -633,6 +634,16 @@ def find_hits(
             # Missing PS belongs to the selected row too. Do not borrow linkage
             # from a different event at the same position.
             metrics.setdefault("PS", ".")
+            # A gain written from depth with one extra copy leaves its other
+            # allele uncalled; one extra copy is on one chromosome.
+            genotype_written = metrics.get("GT", ".")
+            gain_genotype = genotype_of_gain(match.vcf)
+            gain_read = ""
+            if gain_genotype is not None:
+                metrics["GT"] = gain_genotype
+                gain_read = (
+                    f" GT_written={genotype_written} CN={metrics.get('CN', '.')}"
+                )
             vcf.variants[db_token] = metrics
             selected_sv_filters[db_token] = match.vcf.filter_value
             var_map[db_token] = match.variant
@@ -645,7 +656,7 @@ def find_hits(
                 f"SVLEN={match.vcf.svlen} GT={metrics.get('GT', '.')} "
                 f"PS={metrics['PS']} FILTER={match.vcf.filter_value} "
                 f"matched_by={match.matched_by}"
-                f"{claim_written}"
+                f"{claim_written}{gain_read}"
             )
 
     # Exchanges between two facing genes, assembled from the file's junctions.

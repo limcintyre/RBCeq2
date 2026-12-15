@@ -3197,6 +3197,89 @@ def kind_from_claim(typed: str, alt: str, claim: str) -> str:
     return typed
 
 
+def is_copy_number_gain(info: dict[str, str], alt: str) -> bool:
+    """Decide whether a row states a gain of copies measured from depth.
+
+    Args:
+        info (dict[str, str]): Parsed INFO of the row.
+        alt (str): The ALT field as written.
+
+    Returns:
+        bool: True if the ALT is the symbolic duplication and the row is a
+        copy-number row: typed as one in INFO, or claiming depth, alone or
+        with a junction. A duplication row that claims a junction only is not
+        one: it states a junction, not a number of copies.
+
+    Example:
+        >>> is_copy_number_gain({"SVTYPE": "CNV", "SVCLAIM": "DJ"}, "<DUP>")
+        True
+        >>> is_copy_number_gain({"SVTYPE": "DUP", "SVCLAIM": "J"}, "<DUP:TANDEM>")
+        False
+        >>> is_copy_number_gain({"SVTYPE": "CNV", "SVCLAIM": "D"}, "<DEL>")
+        False
+    """
+    if not (alt.startswith("<") and alt.endswith(">")):
+        return False
+    if alt.strip("<>").split(":")[0].upper() != "DUP":
+        return False
+    return info.get("SVTYPE") == COPY_NUMBER_KIND or claim_of(info) in (
+        CLAIM_DEPTH,
+        CLAIM_DEPTH_AND_JUNCTION,
+    )
+
+
+def genotype_of_gain(event: "SvEvent") -> str | None:
+    """Give the genotype a gain row states where it leaves an allele uncalled.
+
+    A gain written from depth says how many copies there are and that the
+    extra one exists, but not what the other chromosome carries: its genotype
+    has one alternate allele and the rest missing. Where the copy number is
+    exactly one more than the number of alleles the genotype has, there is one
+    extra copy, and one extra copy is on one chromosome: the missing alleles
+    are the reference. With two or more extra copies the row does not say
+    whether they are on one chromosome or more, and it is left as written.
+
+    Args:
+        event (SvEvent): A row of the file.
+
+    Returns:
+        str | None: The genotype with its missing alleles read as the
+        reference, the separator kept; None where the row is not such a gain,
+        writes no copy number, has no missing allele or has not exactly one
+        alternate allele, or has other than one extra copy.
+
+    Example:
+        >>> def gain(gt, cn, info="SVTYPE=CNV;SVCLAIM=D", alt="<DUP>"):
+        ...     return SvEvent(
+        ...         chrom="4", pos=143999879, end=144119377, svtype="CNV",
+        ...         svlen=119498, alt=alt, id="GAIN.1", qual="150", variant="v",
+        ...         info=_parse_info(info), sample_fmt="GT:CN",
+        ...         sample_value=f"{gt}:{cn}",
+        ...     )
+        >>> genotype_of_gain(gain("./1", "3")), genotype_of_gain(gain(".|1", "3"))
+        ('0/1', '0|1')
+        >>> genotype_of_gain(gain("./1", "4")), genotype_of_gain(gain("1", "2"))
+        (None, None)
+    """
+    if not is_copy_number_gain(event.info, event.alt):
+        return None
+    values = dict(zip(event.sample_fmt.split(":"), event.sample_value.split(":")))
+    genotype = values.get("GT", "").strip()
+    alleles = re.split(r"[/|]", genotype)
+    missing = alleles.count(".")
+    if not missing or len(alleles) - missing != 1:
+        return None
+    if any(allele in ("", "0") for allele in alleles):
+        return None
+    try:
+        copies = float(values.get("CN", ""))
+    except ValueError:
+        return None
+    if copies != len(alleles) + 1:
+        return None
+    return re.sub(r"\.", "0", genotype)
+
+
 def _get_svlen_from_info(info: dict[str, str]) -> int:
     """Extract SVLEN from INFO dict, handling multi-allelic and missing cases.
 
