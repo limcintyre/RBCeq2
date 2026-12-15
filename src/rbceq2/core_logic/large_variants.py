@@ -3280,6 +3280,456 @@ def genotype_of_gain(event: "SvEvent") -> str | None:
     return re.sub(r"\.", "0", genotype)
 
 
+LOSS = "loss"
+GAIN = "gain"
+
+
+def depth_direction(event: "SvEvent") -> str:
+    """Say whether a row is a loss or a gain of copies measured from depth alone.
+
+    A row is depth alone when it claims depth and nothing else, or writes no
+    claim and is typed as a copy-number row (``kind_from_claim``). Its ALT
+    names the direction: the symbolic deletion is a loss, the symbolic
+    duplication a gain.
+
+    Args:
+        event (SvEvent): A row, as the reader gives it.
+
+    Returns:
+        str: ``LOSS``, ``GAIN``, or '' for a row that is not depth alone or
+        whose ALT names neither direction.
+
+    Example:
+        >>> def row(kind, alt):
+        ...     return SvEvent(
+        ...         chrom="1", pos=25294315, end=25310557, svtype=kind, svlen=0,
+        ...         alt=alt, id="r", qual="50", variant="v", info={},
+        ...     )
+        >>> depth_direction(row("CNV", "<DEL>")), depth_direction(row("CNV", "<DUP>"))
+        ('loss', 'gain')
+        >>> depth_direction(row("DEL", "<DEL>")), depth_direction(row("CNV", "<CNV>"))
+        ('', '')
+    """
+    if event.svtype != COPY_NUMBER_KIND:
+        return ""
+    alt = event.alt
+    if not (alt.startswith("<") and alt.endswith(">")):
+        return ""
+    named = alt.strip("<>").split(":")[0].upper()
+    return {"DEL": LOSS, "DUP": GAIN}.get(named, "")
+
+
+def _sample_values(event: "SvEvent") -> dict[str, str]:
+    """The sample's fields of a row, by FORMAT key."""
+    return dict(zip(event.sample_fmt.split(":"), event.sample_value.split(":")))
+
+
+def _genotype_alleles(event: "SvEvent") -> list[str]:
+    """The alleles of a row's genotype as written, phased or not."""
+    return re.split(r"[/|]", _sample_values(event).get("GT", ".").strip())
+
+
+def copies_lost(event: "SvEvent") -> int:
+    """Give how many copies a loss row says are lost.
+
+    Returns:
+        int: The number of alternate alleles its genotype calls. 0 where it
+        calls none: the row states no loss in this sample.
+
+    Example:
+        >>> def loss(gt):
+        ...     return SvEvent(
+        ...         chrom="1", pos=25294315, end=25310557, svtype="CNV", svlen=0,
+        ...         alt="<DEL>", id="r", qual="50", variant="v", info={},
+        ...         sample_fmt="GT:CN", sample_value=f"{gt}:1",
+        ...     )
+        >>> copies_lost(loss("0/1")), copies_lost(loss("1/1")), copies_lost(loss("./."))
+        (1, 2, 0)
+    """
+    return sum(1 for allele in _genotype_alleles(event) if allele not in ("", ".", "0"))
+
+
+def copies_gained(event: "SvEvent") -> int:
+    """Give how many extra copies a gain row says there are.
+
+    A gain written from depth states the copies it counted. The extra copies
+    are that number less the number of alleles its genotype has. A row that
+    writes no copy number states one extra copy for each alternate allele its
+    genotype calls.
+
+    Returns:
+        int: The extra copies. 0 where the genotype calls no alternate allele,
+        or the copy number is not a whole number of copies above the number
+        of alleles: the row states no gain in this sample.
+
+    Example:
+        >>> def gain(sample, fmt="GT:CN"):
+        ...     return SvEvent(
+        ...         chrom="1", pos=25381890, end=25399049, svtype="CNV", svlen=0,
+        ...         alt="<DUP>", id="r", qual="50", variant="v", info={},
+        ...         sample_fmt=fmt, sample_value=sample,
+        ...     )
+        >>> copies_gained(gain("./1:3")), copies_gained(gain("./1:4"))
+        (1, 2)
+        >>> copies_gained(gain("./.:2")), copies_gained(gain("./1:2"))
+        (0, 0)
+        >>> copies_gained(gain("0/1", fmt="GT")), copies_gained(gain("1", fmt="GT"))
+        (1, 1)
+    """
+    alleles = _genotype_alleles(event)
+    called = sum(1 for allele in alleles if allele not in ("", ".", "0"))
+    if not called:
+        return 0
+    written = _sample_values(event).get("CN", "").strip()
+    if written in ("", "."):
+        return called
+    try:
+        extra = float(written) - len(alleles)
+    except ValueError:
+        return called
+    return int(extra) if extra >= 1 and extra == int(extra) else 0
+
+
+def pair_defs(db_defs: Iterable[SvDef], exons: CodingExons) -> list[ExchangeDef]:
+    """Give the pairs of definitions that state one stretch replaced by another.
+
+    An allele states such a pair when, of its definitions written as a size,
+    exactly one is a deletion and exactly one an insertion or duplication, the
+    two are on one chromosome, each holds coding exons of one gene only, and
+    the two genes differ: exons of one gene lost, exons of another present
+    once more. Nothing is asked of where the two genes lie or which way each
+    runs, and no exon number is compared between them. An allele that holds
+    more of either kind states something else and gives no pair. Alleles that
+    hold the same two tokens give one pair.
+
+    Args:
+        db_defs (Iterable[SvDef]): Definitions of the build in use, as
+            ``load_db_defs`` returns them.
+        exons (CodingExons): The coding exons of the build in use.
+
+    Returns:
+        list[ExchangeDef]: The pairs, in order of chromosome, the deletion's
+        position and then the two tokens. ``receives`` is the gene of the
+        deletion and ``gives`` the gene of the insertion or duplication.
+    """
+
+    def held(definition: SvDef) -> tuple[CodingExon, ...]:
+        return exons.touched(
+            definition.chrom, definition.pos + 1, definition.pos + definition.length
+        )
+
+    def gene_of(definition: SvDef) -> str:
+        genes = {exon.gene for exon in held(definition)}
+        return genes.pop() if len(genes) == 1 else ""
+
+    by_allele: dict[str, list[SvDef]] = defaultdict(list)
+    for definition in db_defs:
+        if definition.svtype in ("DEL", "INS", "DUP") and written_as_a_size(
+            definition.raw
+        ):
+            by_allele[definition.id].append(definition)
+    pairs: dict[tuple[str, str, str], tuple[SvDef, SvDef, list[str]]] = {}
+    for allele, definitions in by_allele.items():
+        deletions = {d.raw: d for d in definitions if d.svtype == "DEL"}
+        additions = {d.raw: d for d in definitions if d.svtype != "DEL"}
+        if len(deletions) != 1 or len(additions) != 1:
+            continue
+        (replaced,), (given,) = deletions.values(), additions.values()
+        if replaced.chrom != given.chrom:
+            continue
+        if not gene_of(replaced) or not gene_of(given):
+            continue
+        if gene_of(replaced) == gene_of(given):
+            continue
+        key = (replaced.chrom, replaced.raw, given.raw)
+        pairs.setdefault(key, (replaced, given, []))[2].append(allele)
+    return [
+        ExchangeDef(
+            replaced=replaced,
+            given=given,
+            receives=gene_of(replaced),
+            gives=gene_of(given),
+            alleles=tuple(sorted(set(alleles))),
+        )
+        for replaced, given, alleles in sorted(
+            pairs.values(),
+            key=lambda pair: (pair[0].chrom, pair[0].pos, pair[0].raw, pair[1].raw),
+        )
+    ]
+
+
+@dataclass(slots=True, frozen=True)
+class LossAndGainMatch:
+    """One loss and one gain of a file matched to one pair of definitions.
+
+    Both tokens of the pair carry the one genotype, phase set and FILTER given
+    here.
+
+    Attributes:
+        pair (ExchangeDef): The pair of definitions matched.
+        loss (SvEvent): The loss row.
+        gain (SvEvent): The gain row.
+        exons (tuple[tuple[CodingExon, ...], tuple[CodingExon, ...]]): The
+            coding exons the loss holds and those the gain holds.
+        copies (tuple[int, int]): The copies lost and the extra copies gained,
+            as the two rows state them.
+        genotype (str): The smaller of the two numbers of copies, written as
+            a genotype of as many alleles as the loss row's has. Phased only
+            where ``genotype_of_loss_and_gain`` says so.
+        phase_set (str): The phase set of a phased genotype, or ``.``.
+        filter_value (str): ``PASS`` when both rows are; otherwise every other
+            FILTER value the two carry, in order, joined by ``;``.
+    """
+
+    pair: ExchangeDef
+    loss: SvEvent
+    gain: SvEvent
+    exons: tuple[tuple[CodingExon, ...], tuple[CodingExon, ...]]
+    copies: tuple[int, int]
+    genotype: str
+    phase_set: str
+    filter_value: str
+
+    @property
+    def matched_by(self) -> str:
+        """Say how the two rows were matched, for the debug record.
+
+        Returns:
+            str: ``exons_lost_and_gained(...)`` with the exons the loss holds,
+            ``<`` and the exons the gain holds.
+        """
+        return (
+            f"exons_lost_and_gained({describe_exons(self.exons[0])}"
+            f"<{describe_exons(self.exons[1])})"
+        )
+
+    @property
+    def source(self) -> str:
+        """The two rows, for the debug record."""
+        return f"{describe_depth_row(self.loss)} {describe_depth_row(self.gain)}"
+
+    @property
+    def variants(self) -> tuple[str, str]:
+        """The source of each token, in the form the variant table writes.
+
+        Returns:
+            tuple[str, str]: For the deletion the loss row, for the insertion
+            or duplication the gain row, each written as
+            ``<chrom>:<POS>_loss_<END>`` or ``<chrom>:<POS>_gain_<END>``.
+        """
+        return (
+            f"{self.loss.chrom}:{self.loss.pos}_{LOSS}_{self.loss.end}",
+            f"{self.gain.chrom}:{self.gain.pos}_{GAIN}_{self.gain.end}",
+        )
+
+
+def describe_depth_row(event: "SvEvent") -> str:
+    """Write a loss or gain row for the debug record: its stretch and what it states.
+
+    Example:
+        >>> loss = SvEvent(
+        ...     chrom="1", pos=25294315, end=25310557, svtype="CNV", svlen=0,
+        ...     alt="<DEL>", id="r", qual="50", variant="v", info={},
+        ...     sample_fmt="GT:CN", sample_value="0/1:1",
+        ... )
+        >>> describe_depth_row(loss)
+        'loss=1:25294315-25310557(GT=0/1,CN=1)'
+    """
+    values = _sample_values(event)
+    return (
+        f"{depth_direction(event) or event.svtype}={event.chrom}:{event.pos}-"
+        f"{event.end}(GT={values.get('GT', '.')},CN={values.get('CN', '.')})"
+    )
+
+
+def genotype_of_loss_and_gain(loss: "SvEvent", gain: "SvEvent") -> tuple[str, str]:
+    """Give the genotype and phase set of a stretch replaced, from its two rows.
+
+    The two rows need not state the same number of copies: a sample with the
+    replaced stretch on one chromosome and the whole gene deleted on the other
+    has two copies lost and one gained. The stretch replaced is present as
+    many times as the smaller of the two numbers. The genotype has as many
+    alleles as the loss row's.
+
+    It is phased only where both rows are phased in one phase set, call their
+    alternate alleles at the same places, and so state the same copies there.
+
+    Args:
+        loss (SvEvent): The loss row; it calls at least one alternate allele.
+        gain (SvEvent): The gain row; it states at least one extra copy.
+
+    Returns:
+        tuple[str, str]: The genotype and its phase set (``.`` if unphased).
+
+    Example:
+        >>> def row(alt, sample, end=25310557):
+        ...     return SvEvent(
+        ...         chrom="1", pos=25294315, end=end, svtype="CNV", svlen=0,
+        ...         alt=alt, id="r", qual="50", variant="v", info={},
+        ...         sample_fmt="GT:CN:PS", sample_value=sample,
+        ...     )
+        >>> genotype_of_loss_and_gain(row("<DEL>", "0/1:1:."), row("<DUP>", "./1:3:."))
+        ('0/1', '.')
+        >>> genotype_of_loss_and_gain(row("<DEL>", "1/1:0:."), row("<DUP>", "./1:3:."))
+        ('0/1', '.')
+        >>> genotype_of_loss_and_gain(row("<DEL>", "1/1:0:."), row("<DUP>", "1/1:4:."))
+        ('1/1', '.')
+        >>> genotype_of_loss_and_gain(row("<DEL>", "1|0:1:7"), row("<DUP>", "1|.:3:7"))
+        ('1|0', '7')
+        >>> genotype_of_loss_and_gain(row("<DEL>", "1|0:1:7"), row("<DUP>", ".|1:3:7"))
+        ('0/1', '.')
+    """
+    copies = min(copies_lost(loss), copies_gained(gain))
+    lost, gained = _genotype_alleles(loss), _genotype_alleles(gain)
+
+    def places(alleles: list[str]) -> list[bool]:
+        return [allele not in ("", ".", "0") for allele in alleles]
+
+    written = [_sample_values(row) for row in (loss, gain)]
+    phase_sets = {(values.get("PS", ".").strip() or ".") for values in written}
+    if (
+        all("|" in values.get("GT", "") for values in written)
+        and len(phase_sets) == 1
+        and "." not in phase_sets
+        and places(lost) == places(gained)
+        and sum(places(lost)) == copies
+    ):
+        return (
+            "|".join("1" if place else "0" for place in places(lost)),
+            phase_sets.pop(),
+        )
+    return ("/".join(["0"] * (len(lost) - copies) + ["1"] * copies), ".")
+
+
+@dataclass(slots=True, frozen=True)
+class LossesAndGainsOfFile:
+    """What the depth-alone losses and gains of one file state, pair by pair.
+
+    Attributes:
+        matches (tuple[LossAndGainMatch, ...]): A loss and a gain matched to
+            a pair of definitions, neither row being in another such match.
+        set_aside (tuple[LossAndGainMatch, ...]): Matches not to be entered,
+            because one of the two rows is in more than one.
+        unmatched (tuple[tuple[SvEvent, SvEvent], ...]): Each loss in the
+            receiving gene of a pair of definitions with each gain in its
+            giving gene, where the two match no pair.
+    """
+
+    matches: tuple[LossAndGainMatch, ...]
+    set_aside: tuple[LossAndGainMatch, ...]
+    unmatched: tuple[tuple[SvEvent, SvEvent], ...]
+
+
+def losses_and_gains_of_file(
+    pairs: Iterable[ExchangeDef], events: Iterable[SvEvent], exons: CodingExons
+) -> LossesAndGainsOfFile:
+    """Match the depth-alone losses and gains of a file to pairs of definitions.
+
+    Every loss is tried with every gain against every pair. A loss and a gain
+    match a pair when the loss holds exactly the coding exons the pair's
+    deletion holds, and the gain holds at least the coding exons the pair's
+    insertion or duplication holds and none of another gene. Each row is
+    compared with the token of its own gene; no exon number is carried from
+    one gene to the other and no position or length is compared, since the
+    edge of a depth row is where the depth changes and not where a junction
+    lies. A loss with no such gain matches no pair.
+
+    A row that calls no alternate allele in the sample, or a gain that states
+    no extra copy, is neither a loss nor a gain in it.
+
+    A match is kept only when neither of its rows is in another match; where a
+    row is in two, all of them are set aside.
+
+    Args:
+        pairs (Iterable[ExchangeDef]): Pairs, as ``pair_defs`` gives them.
+        events (Iterable[SvEvent]): The rows of one file, as the reader gives
+            them.
+        exons (CodingExons): The coding exons of the build in use.
+
+    Returns:
+        LossesAndGainsOfFile: The matches, the matches set aside and the
+        combinations that match nothing, each in order of position.
+    """
+    held_pairs = list(pairs)
+    rows = list(events)
+    losses = [
+        row for row in rows if depth_direction(row) == LOSS and copies_lost(row) >= 1
+    ]
+    gains = [
+        row for row in rows if depth_direction(row) == GAIN and copies_gained(row) >= 1
+    ]
+
+    def held(chrom: str, first: int, last: int) -> tuple[CodingExon, ...]:
+        return exons.touched(chrom, first, last)
+
+    def of_row(row: SvEvent) -> tuple[CodingExon, ...]:
+        return held(row.chrom, row.pos + 1, row.end)
+
+    def of_token(definition: SvDef) -> tuple[CodingExon, ...]:
+        return held(
+            definition.chrom, definition.pos + 1, definition.pos + definition.length
+        )
+
+    def order(row: SvEvent) -> tuple:
+        return (row.chrom, row.pos, row.end, row.id, row.alt)
+
+    found: list[LossAndGainMatch] = []
+    for pair in held_pairs:
+        replaced, given = of_token(pair.replaced), of_token(pair.given)
+        for loss in losses:
+            if loss.chrom != pair.replaced.chrom or of_row(loss) != replaced:
+                continue
+            for gain in gains:
+                gained = of_row(gain)
+                if (
+                    gain.chrom != pair.given.chrom
+                    or not set(given) <= set(gained)
+                    or any(exon.gene != pair.gives for exon in gained)
+                ):
+                    continue
+                genotype, phase_set = genotype_of_loss_and_gain(loss, gain)
+                found.append(
+                    LossAndGainMatch(
+                        pair=pair,
+                        loss=loss,
+                        gain=gain,
+                        exons=(replaced, gained),
+                        copies=(copies_lost(loss), copies_gained(gain)),
+                        genotype=genotype,
+                        phase_set=phase_set,
+                        filter_value=filter_of_rows((loss, gain)),
+                    )
+                )
+    found.sort(key=lambda match: (order(match.loss), order(match.gain), match.pair.tokens))
+
+    def times_used(row: SvEvent) -> int:
+        return sum(1 for match in found if match.loss is row or match.gain is row)
+
+    kept = [
+        match
+        for match in found
+        if times_used(match.loss) == 1 and times_used(match.gain) == 1
+    ]
+    genes = {(pair.replaced.chrom, pair.receives, pair.gives) for pair in held_pairs}
+    unmatched: list[tuple[SvEvent, SvEvent]] = []
+    for loss in sorted(losses, key=order):
+        lost = {exon.gene for exon in of_row(loss)}
+        for gain in sorted(gains, key=order):
+            gained = {exon.gene for exon in of_row(gain)}
+            if len(lost) != 1 or len(gained) != 1 or loss.chrom != gain.chrom:
+                continue
+            if (loss.chrom, *lost, *gained) not in genes:
+                continue
+            if any(match.loss is loss and match.gain is gain for match in found):
+                continue
+            unmatched.append((loss, gain))
+    return LossesAndGainsOfFile(
+        matches=tuple(kept),
+        set_aside=tuple(match for match in found if match not in kept),
+        unmatched=tuple(unmatched),
+    )
+
+
 def _get_svlen_from_info(info: dict[str, str]) -> int:
     """Extract SVLEN from INFO dict, handling multi-allelic and missing cases.
 
