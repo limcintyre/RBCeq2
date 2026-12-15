@@ -635,11 +635,23 @@ def with_row(rows, index, **changed):
 
 
 class TestThePairsOfTheDatabase(Assembled):
-    def test_fourteen_pairs_between_rhd_and_rhce(self):
-        self.assertEqual(len(self.pairs), 14)
+    def test_fifteen_pairs_between_rhd_and_rhce(self):
+        self.assertEqual(len(self.pairs), 15)
         self.assertEqual(
-            [pair.receives for pair in self.pairs], ["RHD"] * 8 + ["RHCE"] * 6
+            [pair.receives for pair in self.pairs], ["RHD"] * 8 + ["RHCE"] * 7
         )
+
+    def test_rhce_01_44_is_exons_5_to_6_of_both_genes(self):
+        """RHCE exons 5 to 6 replaced by RHD exons 5 to 6, 1,940 bp in each gene."""
+        (pair,) = [pair for pair in self.pairs if "RHCE*01.44" in pair.alleles]
+        self.assertEqual(
+            pair.tokens, ("1:25388974_DEL_1940", "1:25301518_INS_1940")
+        )
+        self.assertEqual((pair.receives, pair.gives), ("RHCE", "RHD"))
+        for definition in (pair.replaced, pair.given):
+            self.assertEqual(
+                sorted(e.number for e in self.matcher._exons_of(definition)), [5, 6]
+            )
 
     def test_alleles_that_hold_the_same_two_tokens_are_one_pair(self):
         by_tokens = {pair.tokens: pair.alleles for pair in self.pairs}
@@ -661,11 +673,10 @@ class TestThePairsOfTheDatabase(Assembled):
         self.assertEqual(len(held), len(self.pairs))
 
     def test_alleles_that_state_something_else_give_no_pair(self):
-        # RHD*01N.42 holds two deletions and two insertions; RHCE*01.44 a
-        # stretch of RHCE exon 5 against RHD exons 5 to 6; RHD*01W.150 one
+        # RHD*01N.42 holds two deletions and two insertions; RHD*01W.150 one
         # insertion alone.
         paired = {allele for pair in self.pairs for allele in pair.alleles}
-        for allele in ("RHD*01N.42", "RHCE*01.44", "RHD*01W.150"):
+        for allele in ("RHD*01N.42", "RHD*01W.150"):
             with self.subTest(allele=allele):
                 self.assertNotIn(allele, paired)
 
