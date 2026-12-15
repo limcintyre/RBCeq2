@@ -2791,8 +2791,14 @@ class SomeHomMultiVariantStrategy:
                     copies_an_allele_must_cover(bg),
                 )
             ]
+        # The first two chunks, or the one chunk there is. Chunks of different sub
+        # types are joined place by place (chunk_geno_list_by_rank), so one chunk
+        # can hold alleles of different weights, and a sample can reach here with
+        # a single chunk of several alleles: one allele present once that
+        # outranks others whose variants are all homozygous.
         return combine_all(
-            self.ranked_chunks[0] + self.ranked_chunks[1], bg.variant_pool_numeric
+            [allele for chunk in self.ranked_chunks[:2] for allele in chunk],
+            bg.variant_pool_numeric,
         )
 
 
