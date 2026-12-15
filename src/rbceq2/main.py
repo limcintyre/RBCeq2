@@ -63,6 +63,7 @@ from rbceq2.IO.vcf import (
 from rbceq2.core_logic.large_variants import (
     ExchangeMatch,
     SvReader,
+    claim_of,
     describe_exons,
     describe_join,
     exchanges_of_file,
@@ -635,12 +636,16 @@ def find_hits(
             vcf.variants[db_token] = metrics
             selected_sv_filters[db_token] = match.vcf.filter_value
             var_map[db_token] = match.variant
+            # A row that writes a claim (depth, a junction or both) says so.
+            claim = claim_of(match.vcf.info)
+            claim_written = f" claim={claim}" if claim else ""
             logger.debug(
                 f"Selected SV evidence: sample={vcf.sample} database={db_token} "
                 f"source={match.variant} POS={match.vcf.pos} END={match.vcf.end} "
                 f"SVLEN={match.vcf.svlen} GT={metrics.get('GT', '.')} "
                 f"PS={metrics['PS']} FILTER={match.vcf.filter_value} "
                 f"matched_by={match.matched_by}"
+                f"{claim_written}"
             )
 
     # Exchanges between two facing genes, assembled from the file's junctions.

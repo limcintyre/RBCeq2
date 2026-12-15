@@ -3122,6 +3122,81 @@ def describe_join(join: JoinBetweenGenes) -> str:
     )
 
 
+# What a row claims to have been called from, as its INFO states it: a measure
+# of abundance (depth), an adjacency (a junction), or both.
+CLAIM_KEY = "SVCLAIM"
+CLAIM_DEPTH = "D"
+CLAIM_JUNCTION = "J"
+CLAIM_DEPTH_AND_JUNCTION = "DJ"
+CLAIMS = (CLAIM_DEPTH, CLAIM_JUNCTION, CLAIM_DEPTH_AND_JUNCTION)
+# The kind of a row called from depth alone. No definition is this kind
+# (``same_kind``), so such a row is matched to nothing.
+COPY_NUMBER_KIND = "CNV"
+_KINDS_AN_ALT_NAMES = ("DEL", "DUP")
+
+
+def claim_of(info: dict[str, str]) -> str:
+    """Give the claim a row writes, or '' where it writes none.
+
+    Args:
+        info (dict[str, str]): Parsed INFO of the row.
+
+    Returns:
+        str: 'D', 'J' or 'DJ' as written. Empty where the key is absent, is the
+        missing value, lists a claim for each of several alleles, or holds
+        anything else: such a row is read by its type alone.
+
+    Example:
+        >>> claim_of({"SVTYPE": "CNV", "SVCLAIM": "DJ"}), claim_of({"SVTYPE": "DEL"})
+        ('DJ', '')
+        >>> claim_of({"SVCLAIM": "."}), claim_of({"SVCLAIM": "D,J"})
+        ('', '')
+    """
+    written = info.get(CLAIM_KEY, "")
+    return written if written in CLAIMS else ""
+
+
+def kind_from_claim(typed: str, alt: str, claim: str) -> str:
+    """Give the kind a row is read as, from its type, its ALT and its claim.
+
+    The claim decides; the type decides only where no claim is written:
+
+      - a row that claims depth alone is a copy-number row, whatever type it
+        is given. Its edges are where depth changes, not where sequence is
+        joined, so it is not compared with a deletion or a duplication;
+      - a row that claims a junction, alone or with depth, is a row of the
+        kind its ALT names where the ALT is the symbolic deletion or
+        duplication, and otherwise of the type it is given;
+      - a row with no claim is of the type it is given.
+
+    Args:
+        typed (str): The row's type, from INFO, its sequences or its ALT.
+        alt (str): The ALT field as written.
+        claim (str): The claim as ``claim_of`` gives it.
+
+    Returns:
+        str: The kind the row is read as.
+
+    Example:
+        A copy-number row that claims both; one that claims depth alone; a
+        row typed as a deletion that claims depth alone; rows with no claim.
+
+        >>> kind_from_claim("CNV", "<DEL>", "DJ"), kind_from_claim("CNV", "<DUP>", "D")
+        ('DEL', 'CNV')
+        >>> kind_from_claim("DEL", "<DEL>", "D"), kind_from_claim("DUP", "<DUP:TANDEM>", "J")
+        ('CNV', 'DUP')
+        >>> kind_from_claim("CNV", "<DEL>", ""), kind_from_claim("DEL", "<DEL>", "")
+        ('CNV', 'DEL')
+    """
+    if claim == CLAIM_DEPTH:
+        return COPY_NUMBER_KIND
+    if claim and typed == COPY_NUMBER_KIND and alt.startswith("<") and alt.endswith(">"):
+        named = alt.strip("<>").split(":")[0].upper()
+        if named in _KINDS_AN_ALT_NAMES:
+            return named
+    return typed
+
+
 def _get_svlen_from_info(info: dict[str, str]) -> int:
     """Extract SVLEN from INFO dict, handling multi-allelic and missing cases.
 
@@ -3238,6 +3313,7 @@ class SvReader:
 
             if svtype is None:
                 continue
+            svtype = kind_from_claim(svtype, alt, claim_of(info))
 
             cipos = _parse_ci(info.get("CIPOS"))
             ciend = _parse_ci(info.get("CIEND"))
