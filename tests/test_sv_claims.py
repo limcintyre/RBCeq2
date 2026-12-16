@@ -2,8 +2,8 @@
 
 A structural row may say what it was called from: abundance (depth), an
 adjacency (a junction), or both. A row that claims depth alone is a
-copy-number row and is matched to nothing here. A row that claims a junction
-is a row of the kind its ALT names. A row with no claim is the type it is
+copy-number row, matched only through a form recorded from such rows. A row
+that claims a junction is a row of the kind its ALT names. A row with no claim is the type it is
 given.
 
 The rows are those of named samples in their short-read files (GRCh38), with
@@ -183,8 +183,11 @@ class TestNamedRowsThroughTheMatcher(unittest.TestCase):
         self.assertEqual((token, row), ("143999961_dup_119kb", "GAIN.1"))
         self.assertTrue(matched_by.startswith("form"), matched_by)
 
-    def test_hg02012_depth_alone_is_matched_to_nothing(self):
-        self.assertEqual(self.given_to(HG02012_RHD), [])
+    def test_hg02012_depth_alone_is_matched_through_the_line_of_its_shape(self):
+        self.assertEqual(
+            self.given_to(HG02012_RHD),
+            [("25272547_DEL_59419", "LOSS.3", "form(sv_forms.tsv:12)")],
+        )
 
     def test_na20342_one_edge_at_a_junction_is_matched_to_nothing(self):
         self.assertEqual(self.given_to(NA20342_RHD), [])

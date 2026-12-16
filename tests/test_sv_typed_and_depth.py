@@ -7,19 +7,18 @@ where it gives another the sample is refused.
 No file measured has both rows for one definition, so every pair of rows here
 is made up: a depth row as a named sample's short-read file writes it
 (GRCh38, INFO cut down, row ids shortened), beside a typed row of the shape
-the same event has in long-read files. The forms file as shipped has no line
-recorded from depth rows; the lines here are given to the matcher directly.
+the same event has in long-read files. The forms file as shipped has the two
+loss lines of the RHD deletion; the gain line here is made up and given to
+the matcher directly.
 """
 
 import unittest
-from unittest import mock
 
 import pandas as pd
 from loguru import logger
 
 from rbceq2.core_logic.large_variants import (
     GAIN_FORM_KIND,
-    LOSS_FORM_KIND,
     SvForm,
     SvMatcher,
     SvReader,
@@ -64,12 +63,9 @@ def depth_form(token, kind, chrom, start, end, line):
 
 
 # The whole-gene RHD deletion from depth: HG00252's row, the second of the two
-# shapes ruled on 9 December, and the line for it as ruled on 15 December.
+# shapes ruled on 9 December. It fits line 12 of the forms file as shipped.
 def rhd_loss(sample="0/1:1", filter_value="PASS"):
     return depth_row("chr1", 25273063, 25331683, "<DEL>", sample, filter_value)
-
-
-RHD_LOSS_LINE = depth_form(RHD_DELETION, LOSS_FORM_KIND, "1", 25273063, 25331683, 90)
 
 
 # Made up: the same deletion as a typed row, inside the ranges the shipped
@@ -100,11 +96,10 @@ def events(*rows):
     return list(SvReader(pd.DataFrame(list(rows), columns=COLUMNS)).events())
 
 
-def with_depth_lines(shipped):
+def with_gain_line(shipped):
     forms = dict(shipped)
-    for line in (RHD_LOSS_LINE, GYP_GAIN_LINE):
-        key = (line.chrom, line.token)
-        forms[key] = (*forms.get(key, ()), line)
+    key = (GYP_GAIN_LINE.chrom, GYP_GAIN_LINE.token)
+    forms[key] = (*forms.get(key, ()), GYP_GAIN_LINE)
     return forms
 
 
@@ -143,7 +138,7 @@ class TestTheMatcherTakesTheTypedRow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.defs = load_db_defs(prepare_db(), svtoken_col="GRCh38")
-        forms = with_depth_lines(load_forms(cls.defs, "GRCh38"))
+        forms = with_gain_line(load_forms(cls.defs, "GRCh38"))
         cls.matcher = SvMatcher(forms=forms, exons=load_coding_exons("GRCh38"))
 
     def matched(self, *rows):
@@ -153,7 +148,7 @@ class TestTheMatcherTakesTheTypedRow(unittest.TestCase):
         self.assertEqual(self.matched(rhd_typed())[RHD_DELETION].vcf.svtype, "DEL")
         alone = self.matched(rhd_loss())[RHD_DELETION]
         self.assertEqual(alone.vcf.svtype, "CNV")
-        self.assertEqual(alone.matched_by, "form(sv_forms.tsv:90)")
+        self.assertEqual(alone.matched_by, "form(sv_forms.tsv:12)")
         self.assertEqual(alone.agreeing, ())
 
     def test_with_both_the_typed_row_is_the_match_and_the_depth_row_agrees(self):
@@ -195,7 +190,7 @@ class TestTheMatcherTakesTheTypedRow(unittest.TestCase):
 
 
 class TestThroughTheProgram(unittest.TestCase):
-    """Rows through find_hits, as one sample, with the depth lines added."""
+    """Rows through find_hits, as one sample, with the forms file as shipped."""
 
     @classmethod
     def setUpClass(cls):
@@ -209,17 +204,13 @@ class TestThroughTheProgram(unittest.TestCase):
         lines = []
         sink = logger.add(lines.append, level="DEBUG", format="{message}")
 
-        def forms_with_depth_lines(defs, build):
-            return with_depth_lines(load_forms(defs, build))
-
         try:
-            with mock.patch("rbceq2.main.load_forms", forms_with_depth_lines):
-                result = find_hits(
-                    self.db, (pd.DataFrame(rows, columns=COLUMNS), "made_up"),
-                    args=parse_args(["--reference_genome", "GRCh38", "--RH", *flags]),
-                    allele_relationships=self.relationships, excluded=[],
-                    ant_mapping=self.ant_mapping,
-                )
+            result = find_hits(
+                self.db, (pd.DataFrame(rows, columns=COLUMNS), "made_up"),
+                args=parse_args(["--reference_genome", "GRCh38", "--RH", *flags]),
+                allele_relationships=self.relationships, excluded=[],
+                ant_mapping=self.ant_mapping,
+            )
         finally:
             logger.remove(sink)
         _, genotypes, _, _, groups, _ = result
@@ -244,7 +235,7 @@ class TestThroughTheProgram(unittest.TestCase):
         genotypes, _, lines = self.run_rows([rhd_loss(), REQUIRED])
         self.assertEqual(genotypes["RHD"], "RHD*01/RHD*01N.01")
         (selected,) = [line for line in lines if "Selected SV evidence" in line]
-        self.assertIn("matched_by=form(sv_forms.tsv:90)", selected)
+        self.assertIn("matched_by=form(sv_forms.tsv:12)", selected)
         self.assertFalse([line for line in lines if "SV depth row agrees" in line])
 
     def test_the_typed_rows_filter_is_the_one_entered(self):

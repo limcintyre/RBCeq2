@@ -8,19 +8,15 @@ however close it lies, and two such rows are not rival evidence.
 The rows are those of named samples in the joint short-read file (GRCh38),
 each sample's own genotype on them, with INFO cut down to the fields the
 reader uses and the row ids shortened. Rows said to be made up are in no file
-measured. The two lines for the RHD deletion from depth are not in the forms
-file as shipped and are given to the matcher directly.
+measured.
 """
 
 import unittest
-from unittest import mock
 
 import pandas as pd
 from loguru import logger
 
 from rbceq2.core_logic.large_variants import (
-    LOSS_FORM_KIND,
-    SvForm,
     SvMatcher,
     SvReader,
     calls_an_alternate,
@@ -35,7 +31,6 @@ from rbceq2.main import find_hits, parse_args
 
 COLUMNS = ["CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT", "SAMPLE"]
 UNCALLED = "./.:."
-RHD_DELETION = "25272547_DEL_59419"
 
 
 def copy_number_row(chrom, pos, end, row_id, sample, claim):
@@ -56,35 +51,15 @@ def ge_row_of_hg01257(sample):
     return copy_number_row("chr2", 126690214, 126693845, "ROW.HG01257", sample, "DJ")
 
 
-# The whole-gene RHD deletion from depth: the two shapes ruled on 9 December.
-# HG00129 is called on the first, HG00252 on the second, HG00096 on neither.
+# The whole-gene RHD deletion from depth: the two shapes ruled on 9 December,
+# lines 11 and 12 of the forms file. HG00129 is called on the first, HG00252 on
+# the second, HG00096 on neither.
 def rhd_shape_1(sample):
     return copy_number_row("chr1", 25271073, 25331683, "SHAPE.1", sample, "D")
 
 
 def rhd_shape_2(sample):
     return copy_number_row("chr1", 25273063, 25331683, "SHAPE.2", sample, "D")
-
-
-def depth_line(start, end, line):
-    return SvForm(
-        build="GRCh38", chrom="1", token=RHD_DELETION, row_kind=LOSS_FORM_KIND,
-        start_low=start, start_high=start, end_low=end, end_high=end,
-        length_low=end - start, length_high=end - start, carriers=1,
-        examples="named in the test", input_kind="short reads, depth",
-        ruled="2026-12-09, maintainer", note="", line=line,
-    )
-
-
-def with_the_two_depth_lines(shipped):
-    forms = dict(shipped)
-    key = ("1", RHD_DELETION)
-    forms[key] = (
-        *(f for f in forms.get(key, ()) if f.row_kind != LOSS_FORM_KIND),
-        depth_line(25271073, 25331683, 90),
-        depth_line(25273063, 25331683, 91),
-    )
-    return forms
 
 
 def events(*rows):
@@ -111,7 +86,7 @@ class TestTheMatcher(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.defs = load_db_defs(prepare_db(), svtoken_col="GRCh38")
-        forms = with_the_two_depth_lines(load_forms(cls.defs, "GRCh38"))
+        forms = load_forms(cls.defs, "GRCh38")
         cls.matcher = SvMatcher(forms=forms, exons=load_coding_exons("GRCh38"))
 
     def given_to(self, *rows):
@@ -209,22 +184,16 @@ class TestThroughTheProgram(unittest.TestCase):
         cls.relationships = {bg_type: relationships}
         cls.ant_mapping = build_antigen_map_for_checks(cls.db.df)
 
-    def run_rows(self, rows, depth_lines=False):
+    def run_rows(self, rows):
         lines = []
         sink = logger.add(lines.append, level="DEBUG", format="{message}")
-
-        def forms(defs, build):
-            shipped = load_forms(defs, build)
-            return with_the_two_depth_lines(shipped) if depth_lines else shipped
-
         try:
-            with mock.patch("rbceq2.main.load_forms", forms):
-                result = find_hits(
-                    self.db, (pd.DataFrame(rows, columns=COLUMNS), "one_of_several"),
-                    args=parse_args(["--reference_genome", "GRCh38", "--RH"]),
-                    allele_relationships=self.relationships, excluded=[],
-                    ant_mapping=self.ant_mapping,
-                )
+            result = find_hits(
+                self.db, (pd.DataFrame(rows, columns=COLUMNS), "one_of_several"),
+                args=parse_args(["--reference_genome", "GRCh38", "--RH"]),
+                allele_relationships=self.relationships, excluded=[],
+                ant_mapping=self.ant_mapping,
+            )
         finally:
             logger.remove(sink)
         _, genotypes, _, _, _, _ = result
@@ -262,8 +231,18 @@ class TestThroughTheProgram(unittest.TestCase):
              "RHD*01/RHD*01"),
         ):
             with self.subTest(sample=name):
-                genotypes, _ = self.run_rows([*rows, ordinary], depth_lines=True)
+                genotypes, selected = self.run_rows([*rows, ordinary])
                 self.assertEqual(genotypes["RHD"], expected)
+                (line,) = selected
+                self.assertIn("database=1:25272547_DEL_59419", line)
+
+    def test_hg00096_is_entered_as_not_called_on_the_first_shape(self):
+        _, selected = self.run_rows(
+            [rhd_shape_1(UNCALLED), rhd_shape_2(UNCALLED)]
+        )
+        (line,) = selected
+        self.assertIn("source=1:25271073_cnv_60kb", line)
+        self.assertIn("GT=./. PS=. FILTER=PASS matched_by=form(sv_forms.tsv:11)", line)
 
 
 if __name__ == "__main__":

@@ -160,14 +160,15 @@ class TestRowsAgainstShippedForms(unittest.TestCase):
     def test_rows_outside_a_form_do_not_fit(self):
         self.check(OUTSIDE)
 
-    def test_the_shipped_file_holds_nine_forms_of_eight_definitions(self):
+    def test_the_shipped_file_holds_eleven_forms_of_eight_definitions(self):
         # Three record that a definition has been observed; its carriers meet
-        # the criteria from the token too. The last two are the two halves of
-        # an exchange observed as junctions.
+        # the criteria from the token too. Two are the two halves of an
+        # exchange observed as junctions. The RHD deletion has two more, for
+        # the two shapes a loss row written from depth has.
         self.assertEqual(
             {token: len(forms) for token, forms in self.forms.items()},
             {
-                RHD_DELETION: 2,
+                RHD_DELETION: 4,
                 GYPB_110KB: 1,
                 GYPB_19KB: 1,
                 ("4", "143991719_del_103kb"): 1,  # GYPB*05N.02
@@ -178,7 +179,13 @@ class TestRowsAgainstShippedForms(unittest.TestCase):
             },
         )
         self.assertEqual(
-            [f.input_kind for f in self.forms[RHD_DELETION]], [ALIGNER_A, ALIGNER_B]
+            [(f.row_kind, f.input_kind) for f in self.forms[RHD_DELETION]],
+            [
+                ("DEL", ALIGNER_A),
+                ("DEL", ALIGNER_B),
+                ("LOSS", "short reads, depth"),
+                ("LOSS", "short reads, depth"),
+            ],
         )
 
     def test_no_form_is_recorded_for_the_other_build(self):

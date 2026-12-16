@@ -5,8 +5,9 @@ lies, so the shape such a row has for a definition is recorded on lines of
 its own kind: ``LOSS`` and ``GAIN``. A line of those kinds is fitted only by
 a depth-alone row, and a depth-alone row by no line of another kind.
 
-The forms file as shipped has no such line yet; the lines here are given to
-the matcher directly. The rows are those of named samples in their short-read
+The forms file as shipped has two such lines, for the two shapes the
+whole-gene RHD deletion has as one loss row. It has no gain line; the one
+here is made up and given to the matcher directly. The rows are those of named samples in their short-read
 files (GRCh38), with INFO cut down to the fields the reader uses and the row
 ids shortened. Rows said to be made up are in no file measured.
 """
@@ -14,6 +15,7 @@ ids shortened. Rows said to be made up are in no file measured.
 import unittest
 
 import pandas as pd
+from loguru import logger
 
 from rbceq2.core_logic.large_variants import (
     FORM_COLUMNS,
@@ -30,7 +32,9 @@ from rbceq2.core_logic.large_variants import (
     load_forms,
     parse_forms,
 )
-from rbceq2.db.db import prepare_db
+from rbceq2.core_logic.utils import sub_alleles_relationships
+from rbceq2.db.db import Db, build_antigen_map_for_checks, prepare_db
+from rbceq2.main import find_hits, parse_args
 
 COLUMNS = ["CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT", "SAMPLE"]
 RHD_DELETION = "25272547_DEL_59419"
@@ -69,10 +73,11 @@ def depth_form(token, kind, chrom, start, end, line):
     )
 
 
-# The two shapes of the RHD deletion, one line each, as ruled on 15 December.
+# The two shapes of the RHD deletion, one line each, as ruled on 15 December:
+# lines 11 and 12 of the forms file as shipped.
 RHD_LOSS_LINES = (
-    depth_form(RHD_DELETION, LOSS_FORM_KIND, "1", 25271073, 25331683, 2),
-    depth_form(RHD_DELETION, LOSS_FORM_KIND, "1", 25273063, 25331683, 3),
+    depth_form(RHD_DELETION, LOSS_FORM_KIND, "1", 25271073, 25331683, 11),
+    depth_form(RHD_DELETION, LOSS_FORM_KIND, "1", 25273063, 25331683, 12),
 )
 # Made up: the shape of HG00651's row as a line. No gain shape is ruled yet.
 GYP_GAIN_LINE = depth_form(GYP_401_02, GAIN_FORM_KIND, "4", 143999879, 144119377, 4)
@@ -122,14 +127,28 @@ class TestTheFormsFileTakesTheTwoKinds(unittest.TestCase):
         self.assertEqual((form.start_low, form.end_high, form.length_low),
                          (25273063, 25331683, 58620))
 
-    def test_the_shipped_file_has_no_line_of_either_kind_yet(self):
+    def test_the_shipped_file_has_the_two_loss_lines_of_the_rhd_deletion(self):
         defs = load_db_defs(prepare_db(), svtoken_col="GRCh38")
-        kinds = {
-            form.row_kind
-            for forms in load_forms(defs, "GRCh38").values()
+        shipped = load_forms(defs, "GRCh38")
+        from_depth = [
+            form
+            for forms in shipped.values()
             for form in forms
-        }
-        self.assertFalse(kinds & {LOSS_FORM_KIND, GAIN_FORM_KIND})
+            if form.row_kind in (LOSS_FORM_KIND, GAIN_FORM_KIND)
+        ]
+        self.assertEqual(
+            [
+                (f.token, f.row_kind, f.line, f.start_low, f.start_high, f.end_low,
+                 f.end_high, f.length_low, f.length_high, f.carriers)
+                for f in from_depth
+            ],
+            [
+                (RHD_DELETION, "LOSS", 11, 25271073, 25271073, 25331683, 25331683,
+                 60610, 60610, 228),
+                (RHD_DELETION, "LOSS", 12, 25273063, 25273063, 25331683, 25331683,
+                 58620, 58620, 11),
+            ],
+        )
 
 
 class TestWhichRowsFitADepthLine(unittest.TestCase):
@@ -179,28 +198,30 @@ class TestTheMatcherReadsDepthRowsThroughDepthLines(unittest.TestCase):
             for match in matcher.match(self.defs, events(*rows))
         }
 
-    def with_lines(self, *lines):
-        forms = dict(self.shipped)
-        for line in lines:
-            key = (line.chrom, line.token)
-            forms[key] = (*forms.get(key, ()), line)
-        return forms
+    def without_depth_lines(self):
+        return {
+            key: tuple(f for f in forms if f.row_kind != LOSS_FORM_KIND)
+            for key, forms in self.shipped.items()
+        }
 
     def test_hg00129_and_hg00252_each_fit_the_line_of_their_shape(self):
-        forms = self.with_lines(*RHD_LOSS_LINES)
         self.assertEqual(
-            self.matched(forms, HG00129), {(RHD_DELETION, "form(sv_forms.tsv:2)")}
+            self.matched(self.shipped, HG00129),
+            {(RHD_DELETION, "form(sv_forms.tsv:11)")},
         )
         self.assertEqual(
-            self.matched(forms, HG00252), {(RHD_DELETION, "form(sv_forms.tsv:3)")}
+            self.matched(self.shipped, HG00252),
+            {(RHD_DELETION, "form(sv_forms.tsv:12)")},
         )
 
-    def test_with_the_file_as_shipped_they_are_matched_to_nothing(self):
-        self.assertEqual(self.matched(self.shipped, HG00129, HG00252), set())
+    def test_without_the_two_lines_they_are_matched_to_nothing(self):
+        forms = self.without_depth_lines()
+        for row in (HG00129, HG00252):
+            with self.subTest(row=row[2]):
+                self.assertEqual(self.matched(forms, row), set())
 
     def test_a_piece_of_the_deletion_and_the_loss_of_a_conversion_fit_neither(self):
-        forms = self.with_lines(*RHD_LOSS_LINES)
-        self.assertEqual(self.matched(forms, HG00099, HG02283), set())
+        self.assertEqual(self.matched(self.shipped, HG00099, HG02283), set())
 
     def test_a_typed_row_of_the_same_shape_does_not_fit_a_loss_line(self):
         # Made up: HG00252's row typed as a deletion that claims a junction.
@@ -208,8 +229,7 @@ class TestTheMatcherReadsDepthRowsThroughDepthLines(unittest.TestCase):
             *HG00252[:7], "SVLEN=-58620;SVTYPE=DEL;END=25331683;SVCLAIM=J",
             *HG00252[8:],
         )
-        forms = self.with_lines(*RHD_LOSS_LINES)
-        self.assertEqual(self.matched(forms, typed), set())
+        self.assertEqual(self.matched(self.shipped, typed), set())
 
     def test_made_up_a_gain_line_is_fitted_by_hg00651_and_not_by_a_typed_row(self):
         forms = {("4", GYP_401_02): (GYP_GAIN_LINE,)}
@@ -224,6 +244,68 @@ class TestTheMatcherReadsDepthRowsThroughDepthLines(unittest.TestCase):
         (found,) = self.matched(self.shipped, HG00622)
         self.assertEqual(found[0], GYP_401_02)
         self.assertTrue(found[1].startswith("form(sv_forms.tsv:"))
+
+
+# The ordinary row both samples have at 25,317,062, called homozygous.
+ORDINARY_ROW = ("chr1", 25317062, ".", "T", "C", "50", "PASS", ".", "GT", "1/1")
+
+
+class TestTheRhdDeletionFromDepthThroughTheProgram(unittest.TestCase):
+    """Rows through find_hits, as one sample, with the forms file as shipped."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.db = Db(ref="GRCh38", df=prepare_db())
+        kn = {"KN": [a for a in cls.db.make_alleles() if a.blood_group == "KN"]}
+        relationships, bg_type = sub_alleles_relationships(kn, "KN")
+        cls.relationships = {bg_type: relationships}
+        cls.ant_mapping = build_antigen_map_for_checks(cls.db.df)
+
+    def run_rows(self, *rows):
+        lines = []
+        sink = logger.add(lines.append, level="DEBUG", format="{message}")
+        table = pd.DataFrame([[str(cell) for cell in row] for row in rows], columns=COLUMNS)
+        try:
+            result = find_hits(
+                self.db, (table, "named_sample"),
+                args=parse_args(["--reference_genome", "GRCh38", "--RH"]),
+                allele_relationships=self.relationships, excluded=[],
+                ant_mapping=self.ant_mapping,
+            )
+        finally:
+            logger.remove(sink)
+        _, genotypes, _, alphanumeric, _, _ = result
+        selected = [
+            str(line).strip() for line in lines if "Selected SV evidence" in str(line)
+        ]
+        return genotypes, alphanumeric, selected
+
+    def test_hg00129_both_copies_lost(self):
+        genotypes, alphanumeric, selected = self.run_rows(HG00129, ORDINARY_ROW)
+        self.assertEqual(genotypes["RHD"], "RHD*01N.01/RHD*01N.01")
+        self.assertEqual(alphanumeric["RHD"], "D-")
+        self.assertEqual(
+            selected,
+            [
+                "Selected SV evidence: sample=named_sample "
+                "database=1:25272547_DEL_59419 source=1:25271073_cnv_60kb "
+                "POS=25271073 END=25331683 SVLEN=-60610 GT=1/1 PS=. FILTER=PASS "
+                "matched_by=form(sv_forms.tsv:11) claim=D"
+            ],
+        )
+
+    def test_hg00252_one_copy_lost(self):
+        genotypes, alphanumeric, selected = self.run_rows(HG00252, ORDINARY_ROW)
+        self.assertEqual(genotypes["RHD"], "RHD*01/RHD*01N.01")
+        self.assertEqual(alphanumeric["RHD"], "D+")
+        (line,) = selected
+        self.assertIn("GT=0/1", line)
+        self.assertIn("matched_by=form(sv_forms.tsv:12) claim=D", line)
+
+    def test_hg00099_a_piece_of_the_deletion_is_not_entered(self):
+        genotypes, _, selected = self.run_rows(HG00099, ORDINARY_ROW)
+        self.assertEqual(genotypes["RHD"], "RHD*01/RHD*01")
+        self.assertEqual(selected, [])
 
 
 if __name__ == "__main__":
