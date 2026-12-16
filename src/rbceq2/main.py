@@ -667,6 +667,15 @@ def find_hits(
                 f"matched_by={match.matched_by}"
                 f"{claim_written}{gain_read}"
             )
+            # A depth row matched to the same definition is not entered: the
+            # typed row has the breakpoints. It gave the same genotype.
+            for depth_row in match.agreeing:
+                logger.debug(
+                    f"SV depth row agrees with the row entered: "
+                    f"sample={vcf.sample} database={db_token} "
+                    f"{describe_depth_row(depth_row)} "
+                    f"FILTER={depth_row.filter_value}"
+                )
 
     # Exchanges between two facing genes, assembled from the file's junctions.
     # Every exchange built and every join left unpaired is written to the

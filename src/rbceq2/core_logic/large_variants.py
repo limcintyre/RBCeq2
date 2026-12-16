@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import importlib.resources
 from bisect import bisect_right
-from collections import defaultdict
-from dataclasses import dataclass, field
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field, replace
 from typing import Iterator, Mapping, Protocol, runtime_checkable
 
 import pandas as pd
@@ -1060,6 +1060,10 @@ class MatchResult:
         exons (tuple[CodingExon, ...]): The coding exons the row and the
             definition both hold, when the row was matched by them: the best
             guess for a definition never observed. Empty otherwise.
+        agreeing (tuple[SvEvent, ...]): Rows that state a loss or a gain from
+            depth alone, were matched to the same definition and give the
+            genotype this row gives. They are not entered; the debug record
+            names them. Empty where there is none.
     """
 
     db: SvDef
@@ -1070,6 +1074,7 @@ class MatchResult:
     variant: str
     form: SvForm | None = None
     exons: tuple[CodingExon, ...] = ()
+    agreeing: tuple[SvEvent, ...] = ()
 
     @property
     def matched_by(self) -> str:
@@ -1120,6 +1125,12 @@ class SvMatcher:
         is the definition's kind, holds exactly the coding exons the
         definition holds, and its length is within 0.2 x the definition's
         size (``_same_exons``).
+
+    Where a typed row and a row that states a loss or a gain from depth alone
+    are matched to one definition, the typed row is the evidence, however
+    close the depth row lies to its recorded shape: the typed row has the
+    breakpoints. The depth row must give the same genotype
+    (``genotypes_agree``); the sample is refused where it does not.
 
     A definition is observed when the forms file has a line for it in the
     build in use, of any kind. Such a definition is matched from its token and
@@ -1296,6 +1307,12 @@ class SvMatcher:
         is taken: it is the definition's own row, already in the variant table
         under that token. Any other such tie is refused.
 
+        Where a definition has a typed row and a row that states a loss or a
+        gain from depth alone, the closest row is chosen among the typed rows
+        only. Every such depth row matched to the definition must then give
+        the genotype the chosen row gives, and is kept with the match as
+        agreeing.
+
         Returns:
             list[MatchResult]: The closest matched row per definition, ordered
             by (chrom, pos, distance). A definition no row is matched to has
@@ -1304,7 +1321,8 @@ class SvMatcher:
         Raises:
             BeyondLogicError: Equally close rows have different event,
                 genotype, phase or FILTER evidence, and none of them alone is
-                written exactly as the definition.
+                written exactly as the definition; or a typed row and a depth
+                row matched to one definition give different genotypes.
         """
         results: list[MatchResult] = []
         ev_by_chrom: dict[str, list[SvEvent]] = {}
@@ -1320,8 +1338,19 @@ class SvMatcher:
         # Collect the final best distance before checking ambiguity: an eventual
         # closer row can supersede conflicting candidates encountered earlier.
         best: dict[tuple[str, str, str], list[MatchResult]] = {}
+        # A definition with a typed row takes its evidence from typed rows.
+        # Its depth rows are held apart and compared with the row chosen.
+        with_typed_row = {
+            (r.db.id, r.db.raw, r.db.chrom)
+            for r in results
+            if not depth_direction(r.vcf)
+        }
+        beside_typed: dict[tuple[str, str, str], list[MatchResult]] = {}
         for r in results:
             key = (r.db.id, r.db.raw, r.db.chrom)
+            if depth_direction(r.vcf) and key in with_typed_row:
+                beside_typed.setdefault(key, []).append(r)
+                continue
             if key not in best or r.distance < best[key][0].distance:
                 best[key] = [r]
             elif r.distance == best[key][0].distance:
@@ -1336,7 +1365,9 @@ class SvMatcher:
                 own_token = f"{key[2]}:{key[1]}"
                 own = [m for m in tied if m.vcf.variant == own_token]
                 if len({self._evidence_key(m.vcf) for m in own}) == 1:
-                    selected.append(own[0])
+                    selected.append(
+                        self._with_depth_rows(own[0], beside_typed.get(key, ()))
+                    )
                     continue
                 details = []
                 for chrom, pos, end, kind, length, token, alt, gt, ps, filters in sorted(evidence):
@@ -1351,9 +1382,48 @@ class SvMatcher:
                     + "; ".join(details),
                     raised_by="SvMatcher.match/ambiguous_equal_best_sv_evidence",
                 )
-            selected.append(tied[0])
+            selected.append(
+                self._with_depth_rows(tied[0], beside_typed.get(key, ()))
+            )
 
         return sorted(selected, key=lambda r: (r.db.chrom, r.db.pos, r.distance))
+
+    def _with_depth_rows(
+        self, chosen: MatchResult, depth_matches: Iterable[MatchResult]
+    ) -> MatchResult:
+        """Compare a typed row chosen for a definition with its depth rows.
+
+        Args:
+            chosen (MatchResult): The typed row chosen for the definition.
+            depth_matches (Iterable[MatchResult]): The rows that state a loss
+                or a gain from depth alone and were matched to the same
+                definition.
+
+        Returns:
+            MatchResult: ``chosen``, with the depth rows as ``agreeing``.
+
+        Raises:
+            BeyondLogicError: A depth row gives a genotype other than the
+                chosen row's.
+        """
+        rows = sorted(
+            (match.vcf for match in depth_matches),
+            key=lambda row: (row.pos, row.end, row.alt, row.id),
+        )
+        if not rows:
+            return chosen
+        differing = [row for row in rows if not genotypes_agree(chosen.vcf, row)]
+        if differing:
+            raise BeyondLogicError(
+                f"A typed row and a depth row are both matched to "
+                f"{chosen.db.id} ({chosen.db.chrom}:{chosen.db.raw}) and give "
+                f"different genotypes: {chosen.vcf.svtype} {chosen.vcf.chrom}:"
+                f"{chosen.vcf.pos}-{chosen.vcf.end} "
+                f"GT={genotype_read(chosen.vcf)}; "
+                + "; ".join(describe_depth_row(row) for row in differing),
+                raised_by="SvMatcher.match/typed_row_and_depth_row_for_one_definition",
+            )
+        return replace(chosen, agreeing=tuple(rows))
 
     def _exons_of(self, definition: SvDef) -> tuple[CodingExon, ...]:
         """The coding exons a definition written as a size holds."""
@@ -3327,6 +3397,60 @@ def genotype_of_gain(event: "SvEvent") -> str | None:
 
 LOSS = "loss"
 GAIN = "gain"
+
+
+def genotype_read(event: "SvEvent") -> str:
+    """Give the genotype a row is entered with.
+
+    Returns:
+        str: The genotype as written, or as ``genotype_of_gain`` reads it for
+        a gain of one extra copy that leaves an allele uncalled; ``.`` where
+        the row writes none.
+    """
+    return genotype_of_gain(event) or (
+        _sample_values(event).get("GT", ".").strip() or "."
+    )
+
+
+def genotypes_agree(first: "SvEvent", second: "SvEvent") -> bool:
+    """Decide whether two rows matched to one definition give the same genotype.
+
+    Each genotype is taken as the row is entered with it (``genotype_read``).
+    The two agree where they have the same number of alleles and call the
+    same ones. The order of the alleles counts only where both rows are
+    phased in one phase set; otherwise ``0/1``, ``1/0`` and ``0|1`` are one
+    genotype. An allele a row leaves uncalled states nothing, and agrees with
+    whatever the other row calls there.
+
+    Example:
+        >>> def row(gt, cn="2", alt="<DEL>"):
+        ...     return SvEvent(
+        ...         chrom="1", pos=25273063, end=25331683, svtype="CNV", svlen=0,
+        ...         alt=alt, id="r", qual="50", variant="v",
+        ...         info={"SVTYPE": "CNV", "SVCLAIM": "D"}, sample_fmt="GT:CN",
+        ...         sample_value=f"{gt}:{cn}",
+        ...     )
+        >>> genotypes_agree(row("0/1"), row("0|1")), genotypes_agree(row("0/1"), row("1/1"))
+        (True, False)
+        >>> genotypes_agree(row("0|1"), row("1|0")), genotypes_agree(row("1"), row("1/1"))
+        (False, False)
+        >>> one_extra, two_extra = row("./1", "3", "<DUP>"), row("./1", "4", "<DUP>")
+        >>> genotypes_agree(row("1/1"), one_extra), genotypes_agree(row("1/1"), two_extra)
+        (False, True)
+    """
+    written = genotype_read(first), genotype_read(second)
+    one, other = (re.split(r"[/|]", genotype) for genotype in written)
+    if len(one) != len(other):
+        return False
+    phase_sets = {
+        _sample_values(row).get("PS", ".").strip() or "." for row in (first, second)
+    }
+    if all("|" in genotype for genotype in written) and len(phase_sets) == 1:
+        return all(a == b or "." in (a, b) for a, b in zip(one, other))
+    called = [Counter(a for a in alleles if a != ".") for alleles in (one, other)]
+    return sum((called[0] - called[1]).values()) <= other.count(".") and sum(
+        (called[1] - called[0]).values()
+    ) <= one.count(".")
 
 
 def depth_direction(event: "SvEvent") -> str:
