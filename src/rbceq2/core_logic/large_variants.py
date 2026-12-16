@@ -1126,8 +1126,19 @@ class SvMatcher:
         definition holds, and its length is within 0.2 x the definition's
         size (``_same_exons``).
 
+    A row is evidence of an event in the sample only where the sample calls
+    an alternate allele on it (``calls_an_alternate``). A file of several
+    samples has a row for every event any of them has, and a sample without
+    the event is uncalled or called reference there. Where the sample calls
+    an alternate allele on any row matched to a definition, the row for the
+    definition is chosen among those rows alone. Where it calls one on none,
+    no row is evidence of the event and none can be rival evidence: the
+    closest is kept, so that the definition is entered as not called or
+    called reference, and at equal distance the first by position.
+
     Where a typed row and a row that states a loss or a gain from depth alone
-    are matched to one definition, the typed row is the evidence, however
+    are matched to one definition, and the sample calls an alternate allele
+    on both, the typed row is the evidence, however
     close the depth row lies to its recorded shape: the typed row has the
     breakpoints. The depth row must give the same genotype
     (``genotypes_agree``); the sample is refused where it does not.
@@ -1302,6 +1313,10 @@ class SvMatcher:
             db_defs (Iterable[SvDef]): Iterable of parsed DB definitions.
             events (Iterable[SvEvent]): Iterable of VCF SV events.
 
+        Rows on which the sample calls an alternate allele are compared with
+        each other only; a row on which it calls none is kept for a
+        definition only where no row matched to it calls one.
+
         Where rows at the same distance state different evidence, a row
         written exactly as the definition's token (same position, REF and ALT)
         is taken: it is the definition's own row, already in the variant table
@@ -1338,12 +1353,29 @@ class SvMatcher:
         # Collect the final best distance before checking ambiguity: an eventual
         # closer row can supersede conflicting candidates encountered earlier.
         best: dict[tuple[str, str, str], list[MatchResult]] = {}
+        # A definition takes its evidence from the rows on which the sample
+        # calls an alternate allele. Rows on which it calls none are compared
+        # only where there is no such row.
+        called = {
+            (r.db.id, r.db.raw, r.db.chrom)
+            for r in results
+            if calls_an_alternate(r.vcf)
+        }
+        results = [
+            r
+            for r in results
+            if calls_an_alternate(r.vcf)
+            or (r.db.id, r.db.raw, r.db.chrom) not in called
+        ]
         # A definition with a typed row takes its evidence from typed rows.
-        # Its depth rows are held apart and compared with the row chosen.
+        # Its depth rows are held apart and compared with the row chosen. That
+        # is a comparison of evidence, so it is made only where the sample
+        # calls an alternate allele.
         with_typed_row = {
             (r.db.id, r.db.raw, r.db.chrom)
             for r in results
             if not depth_direction(r.vcf)
+            and (r.db.id, r.db.raw, r.db.chrom) in called
         }
         beside_typed: dict[tuple[str, str, str], list[MatchResult]] = {}
         for r in results:
@@ -1358,6 +1390,13 @@ class SvMatcher:
 
         selected = []
         for key, tied in sorted(best.items()):
+            if key not in called:
+                # No row is evidence of the event in this sample, so equally
+                # close rows are not rival evidence: the first by position.
+                tied = sorted(
+                    tied,
+                    key=lambda m: (m.vcf.pos, m.vcf.end, m.vcf.alt, m.vcf.id),
+                )[:1]
             evidence = {self._evidence_key(match.vcf) for match in tied}
             if len(evidence) > 1:
                 # A row written exactly as the definition is the definition's
@@ -3397,6 +3436,35 @@ def genotype_of_gain(event: "SvEvent") -> str | None:
 
 LOSS = "loss"
 GAIN = "gain"
+
+
+def calls_an_alternate(event: "SvEvent") -> bool:
+    """Decide whether the sample calls an alternate allele on a row.
+
+    A row with no genotype written is taken to call one: a file with no
+    genotypes lists the events of its one sample.
+
+    Example:
+        >>> def row(gt, fmt="GT:CN"):
+        ...     return SvEvent(
+        ...         chrom="1", pos=25273063, end=25331683, svtype="CNV", svlen=0,
+        ...         alt="<DEL>", id="r", qual="50", variant="v", info={},
+        ...         sample_fmt=fmt, sample_value=f"{gt}:1",
+        ...     )
+        >>> [calls_an_alternate(row(gt)) for gt in ("0/1", "1|1", "./1", "1")]
+        [True, True, True, True]
+        >>> [calls_an_alternate(row(gt)) for gt in ("./.", "0/0", ".", "0|.", "0")]
+        [False, False, False, False, False]
+        >>> calls_an_alternate(row("x", fmt="DP:CN"))
+        True
+    """
+    values = _sample_values(event)
+    if "GT" not in values:
+        return True
+    return any(
+        allele not in ("", ".", "0")
+        for allele in re.split(r"[/|]", values["GT"].strip())
+    )
 
 
 def genotype_read(event: "SvEvent") -> str:
