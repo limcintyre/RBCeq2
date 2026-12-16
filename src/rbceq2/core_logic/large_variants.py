@@ -341,7 +341,16 @@ FORMS_FILE = "sv_forms.tsv"
 FORM_MARGIN_BP = 300  # each range of a form is widened by this at both ends
 FORM_BUILDS = ("GRCh37", "GRCh38")
 EXCHANGE_FORM_KIND = "BND"
-FORM_ROW_KINDS = ("DEL", "DUP", "INS", EXCHANGE_FORM_KIND)
+LOSS_FORM_KIND = "LOSS"  # recorded from rows that state a loss from depth alone
+GAIN_FORM_KIND = "GAIN"  # recorded from rows that state a gain from depth alone
+FORM_ROW_KINDS = (
+    "DEL",
+    "DUP",
+    "INS",
+    EXCHANGE_FORM_KIND,
+    LOSS_FORM_KIND,
+    GAIN_FORM_KIND,
+)
 FORM_COLUMNS = (
     "build",
     "chrom",
@@ -379,7 +388,10 @@ class SvForm:
         chrom (str): Chromosome name (no ``chr`` prefix).
         token (str): Database token the form belongs to, as the database
             writes it for that build.
-        row_kind (str): Type of the rows observed (DEL, DUP or INS), or
+        row_kind (str): Type of the rows observed (DEL, DUP or INS);
+            ``LOSS_FORM_KIND`` or ``GAIN_FORM_KIND`` for rows that state a
+            loss or a gain of copies from depth alone, whose edges are where
+            the depth changes and not where a junction lies; or
             ``EXCHANGE_FORM_KIND`` for one half of an exchange observed as
             junctions. For that kind the start and end are the positions of
             the exchange's two junctions in one gene and the length is the end
@@ -431,6 +443,12 @@ def fits_form(
     included: it records an exchange assembled from two junctions, and one
     row states one junction at most.
 
+    A form of kind ``LOSS_FORM_KIND`` or ``GAIN_FORM_KIND`` is fitted only by
+    a row of that kind, which is a row that states a loss or a gain from depth
+    alone (``form_kind_of_row``). Such a row fits no form of another kind, and
+    a deletion or duplication row fits no form of these: a depth edge and a
+    junction are different measurements of one event.
+
     Build and chromosome are not tested here. The caller looks forms up by
     chromosome and token, in the table that ``load_forms`` returns for the
     build in use. The kind of input a form was recorded from is not tested
@@ -438,7 +456,8 @@ def fits_form(
 
     Args:
         form (SvForm): The recorded form.
-        row_type (str): Type of the row (DEL, DUP, INS, ...).
+        row_type (str): Kind of the row as forms name it (DEL, DUP, INS,
+            LOSS, GAIN, ...): ``form_kind_of_row``.
         row_start (int): Position of the row, as written.
         row_end (int): End of the row, as written.
         row_length (int): Absolute length of the row in bp.
@@ -471,6 +490,30 @@ def fits_form(
         _inside_widened(row_start, form.start_low, form.start_high)
         and _inside_widened(row_end, form.end_low, form.end_high)
         and _inside_widened(row_length, form.length_low, form.length_high)
+    )
+
+
+def form_kind_of_row(event: "SvEvent") -> str:
+    """Give the kind a row has when it is compared with a recorded form.
+
+    Returns:
+        str: ``LOSS_FORM_KIND`` or ``GAIN_FORM_KIND`` for a row that states a
+        loss or a gain from depth alone (``depth_direction``); the row's type
+        for any other row.
+
+    Example:
+        >>> def row(kind, alt):
+        ...     return SvEvent(
+        ...         chrom="1", pos=25273063, end=25331683, svtype=kind, svlen=0,
+        ...         alt=alt, id="r", qual="50", variant="v", info={},
+        ...     )
+        >>> form_kind_of_row(row("CNV", "<DEL>")), form_kind_of_row(row("CNV", "<DUP>"))
+        ('LOSS', 'GAIN')
+        >>> form_kind_of_row(row("DEL", "<DEL>")), form_kind_of_row(row("CNV", "<CNV>"))
+        ('DEL', 'CNV')
+    """
+    return {LOSS: LOSS_FORM_KIND, GAIN: GAIN_FORM_KIND}.get(
+        depth_direction(event), event.svtype
     )
 
 
@@ -1070,7 +1113,9 @@ class SvMatcher:
         its start and length meet ``meets_matching_criteria`` against the
         definition's own position and size;
       - through a form: the row fits a recorded form of the definition
-        (``fits_form``);
+        (``fits_form``). A row that states a loss or a gain from depth alone
+        is matched in this way only, and only through a form recorded from
+        such rows;
       - by its exons, the best guess for a definition never observed: the row
         is the definition's kind, holds exactly the coding exons the
         definition holds, and its length is within 0.2 x the definition's
@@ -1212,7 +1257,7 @@ class SvMatcher:
                     ways.append((*from_token, None, held))
 
         for form in self.forms.get((db.chrom, db.raw), ()):
-            if fits_form(form, ev.svtype, ev.pos, ev.end, row_length):
+            if fits_form(form, form_kind_of_row(ev), ev.pos, ev.end, row_length):
                 ways.append(
                     (
                         _beyond_range(ev.pos, form.start_low, form.start_high),
