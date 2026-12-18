@@ -1053,7 +1053,9 @@ class MatchResult:
         pos_delta (int): Difference in start, in bp. From the definition's
             token when the row met the criteria from the token or was matched
             by its exons; from the form's range of starts (0 inside it) when
-            it fitted a form.
+            it fitted a form. Always 0 for a row that states a loss or a gain
+            from depth alone and was matched by its exons: such a row is not
+            compared with a token's position.
         len_delta (int): Difference in length, in bp, measured the same way.
         variant (str): The row as the variant table writes it.
         form (SvForm | None): The recorded form the row fitted, or None.
@@ -1119,12 +1121,20 @@ class SvMatcher:
         definition's own position and size;
       - through a form: the row fits a recorded form of the definition
         (``fits_form``). A row that states a loss or a gain from depth alone
-        is matched in this way only, and only through a form recorded from
-        such rows;
+        fits only a form recorded from such rows;
       - by its exons, the best guess for a definition never observed: the row
         is the definition's kind, holds exactly the coding exons the
         definition holds, and its length is within 0.2 x the definition's
         size (``_same_exons``).
+
+    A row that states a loss or a gain from depth alone has no breakpoints, so
+    it is never compared with a token's position. It is matched through a
+    form recorded from such rows where the definition has been observed, and
+    by its exons where it has not: a loss to a deletion, a gain to a
+    duplication (``DEPTH_ROW_STATES``). A token that belongs to a pair
+    (``pair_defs``) is not matched to such a row by exons: half of a pair is
+    not entered from a depth row alone, and the pair is read from a loss and
+    a gain together (``losses_and_gains_of_file``).
 
     A row is evidence of an event in the sample only where the sample calls
     an alternate allele on it (``calls_an_alternate``). A file of several
@@ -1211,7 +1221,8 @@ class SvMatcher:
           - the forms file has no line for it, so it has not been observed;
           - the row's length is within 0.2 x the definition's size (limit
             inclusive, in whole numbers);
-          - the row is a deletion or a duplication with a stretch of its own;
+          - the row is a deletion or a duplication with a stretch of its own,
+            or states a loss or a gain from depth alone;
           - the definition holds at least one coding exon, and the row holds
             exactly the same ones. The definition's stretch is the base after
             its position and as many bases as its size; the row's is the base
@@ -1234,7 +1245,9 @@ class SvMatcher:
             return ()
         if LENGTH_SIZE_DIVISOR * abs(row_length - db.length) > db.length:
             return ()
-        if ev.svtype not in ("DEL", "DUP") or ev.end <= ev.pos:
+        if ev.end <= ev.pos:
+            return ()
+        if ev.svtype not in ("DEL", "DUP") and not depth_direction(ev):
             return ()
         key = (db.chrom, db.raw)
         if key not in self._exons_of_token:
@@ -1247,7 +1260,9 @@ class SvMatcher:
         of_row = self.exons.touched(ev.chrom, ev.pos + 1, ev.end)
         return of_row if of_row == of_definition else ()
 
-    def fit(self, db: SvDef, ev: SvEvent) -> MatchResult | None:
+    def fit(
+        self, db: SvDef, ev: SvEvent, *, in_a_pair: bool = False
+    ) -> MatchResult | None:
         """Match one row to one definition: token, form or exons.
 
         The exons are tried only where the row does not meet the criteria
@@ -1255,9 +1270,17 @@ class SvMatcher:
         several forms, the closest is reported; at equal distance the token
         or the exons come first, then the forms in file order.
 
+        A row that states a loss or a gain from depth alone is matched by its
+        exons to a definition of the kind it states, and its distance is its
+        difference in length alone. It is not matched by exons where the
+        definition's token belongs to a pair.
+
         Args:
             db (SvDef): Database definition.
             ev (SvEvent): Row of the file.
+            in_a_pair (bool): Whether the definition's token belongs to a pair
+                of definitions (``pair_defs``). ``match`` works it out from
+                the definitions it is given; it is read for a depth row only.
 
         Returns:
             MatchResult | None: The match, or None if the row is not matched
@@ -1277,6 +1300,10 @@ class SvMatcher:
                 held = self._same_exons(db, ev, row_length)
                 if held:
                     ways.append((*from_token, None, held))
+        elif DEPTH_ROW_STATES.get(depth_direction(ev)) == db.svtype and not in_a_pair:
+            held = self._same_exons(db, ev, row_length)
+            if held:
+                ways.append((0, abs(row_length - db.length), None, held))
 
         for form in self.forms.get((db.chrom, db.raw), ()):
             if fits_form(form, form_kind_of_row(ev), ev.pos, ev.end, row_length):
@@ -1317,6 +1344,10 @@ class SvMatcher:
         each other only; a row on which it calls none is kept for a
         definition only where no row matched to it calls one.
 
+        A row that states a loss or a gain from depth alone is not matched by
+        its exons to a definition whose token belongs to a pair among the
+        definitions given (``pair_defs``).
+
         Where rows at the same distance state different evidence, a row
         written exactly as the definition's token (same position, REF and ALT)
         is taken: it is the definition's own row, already in the variant table
@@ -1344,9 +1375,18 @@ class SvMatcher:
         for ev in events:
             ev_by_chrom.setdefault(ev.chrom, []).append(ev)
 
+        db_defs = list(db_defs)
+        # Half of a pair is not entered from a depth row alone.
+        tokens_in_a_pair = {
+            (definition.chrom, definition.raw)
+            for pair in pair_defs(db_defs, self.exons)
+            for definition in (pair.replaced, pair.given)
+        }
+
         for db in db_defs:
+            in_a_pair = (db.chrom, db.raw) in tokens_in_a_pair
             for ev in ev_by_chrom.get(db.chrom, []):
-                found = self.fit(db, ev)
+                found = self.fit(db, ev, in_a_pair=in_a_pair)
                 if found is not None:
                     results.append(found)
 
@@ -3436,6 +3476,8 @@ def genotype_of_gain(event: "SvEvent") -> str | None:
 
 LOSS = "loss"
 GAIN = "gain"
+# The kind of definition a depth-alone row states as a single event.
+DEPTH_ROW_STATES = {LOSS: "DEL", GAIN: "DUP"}
 
 
 def calls_an_alternate(event: "SvEvent") -> bool:

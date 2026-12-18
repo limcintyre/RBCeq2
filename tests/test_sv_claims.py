@@ -2,9 +2,10 @@
 
 A structural row may say what it was called from: abundance (depth), an
 adjacency (a junction), or both. A row that claims depth alone is a
-copy-number row, matched only through a form recorded from such rows. A row
-that claims a junction is a row of the kind its ALT names. A row with no claim is the type it is
-given.
+copy-number row, matched through a form recorded from such rows, or by its
+coding exons where the definition has no line in the forms file. A row that
+claims a junction is a row of the kind its ALT names. A row with no claim is
+the type it is given.
 
 The rows are those of named samples in their short-read files (GRCh38), with
 INFO cut down to the fields the reader uses and the row ids shortened.
@@ -199,18 +200,31 @@ class TestNamedRowsThroughTheMatcher(unittest.TestCase):
             [("143990949_del_19kb", "DEL.1")],
         )
 
+    # The same three rows read as depth alone (made up: each of them claims a
+    # junction too). The ABO deletion is written as a size and has no line in
+    # the forms file, so a loss that holds its coding exons is matched to it
+    # by them. The GE deletion is written as sequence, and the duplication
+    # has a line recorded from typed rows: neither is matched by exons.
+    AS_DEPTH_ALONE = {
+        "LOSS.1": [("133252413_del_6kb", "LOSS.1", "best_guess_exons(ABO:5-7)")],
+        "LOSS.2": [],
+        "GAIN.1": [],
+    }
+
     def test_the_same_rows_with_the_claim_taken_away(self):
-        """Typed as a copy-number row and claiming nothing: matched to nothing."""
+        """Typed as a copy-number row and claiming nothing: depth alone."""
         for row in (HG01566_ABO, HG01257_GE, HG00622_GYP):
             with self.subTest(row=row[2]):
                 unclaimed = with_info(row, row[7].replace(";SVCLAIM=DJ", ""))
-                self.assertEqual(self.given_to(unclaimed), [])
+                self.assertEqual(
+                    self.given_to(unclaimed), self.AS_DEPTH_ALONE[row[2]]
+                )
 
     def test_the_same_rows_claiming_depth_alone(self):
         for row in (HG01566_ABO, HG01257_GE, HG00622_GYP):
             with self.subTest(row=row[2]):
                 depth = with_info(row, row[7].replace("SVCLAIM=DJ", "SVCLAIM=D"))
-                self.assertEqual(self.given_to(depth), [])
+                self.assertEqual(self.given_to(depth), self.AS_DEPTH_ALONE[row[2]])
 
 
 if __name__ == "__main__":
