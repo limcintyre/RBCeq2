@@ -74,8 +74,9 @@ def rhd_typed(sample="0/1", fmt="GT", pos=25266000):
     return typed_row("chr1", pos, pos + 70400, "DEL", sample, fmt)
 
 
-# The duplication from GYPB to GYPA from depth: HG00651's row. Made up: a line
-# of its shape; no gain shape is ruled yet.
+# The duplication from GYPB to GYPA from depth: HG00651's row. The shipped
+# forms file has its shape as line 16; the same shape is also added here as a
+# made-up line 91, which changes nothing.
 def gyp_gain(sample="./1:3"):
     return depth_row("chr4", 143999879, 144119377, "<DUP>", sample)
 

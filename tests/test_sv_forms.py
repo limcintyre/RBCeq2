@@ -160,20 +160,21 @@ class TestRowsAgainstShippedForms(unittest.TestCase):
     def test_rows_outside_a_form_do_not_fit(self):
         self.check(OUTSIDE)
 
-    def test_the_shipped_file_holds_eleven_forms_of_eight_definitions(self):
+    def test_the_shipped_file_holds_sixteen_forms_of_eight_definitions(self):
         # Three record that a definition has been observed; its carriers meet
         # the criteria from the token too. Two are the two halves of an
-        # exchange observed as junctions. The RHD deletion has two more, for
-        # the two shapes a loss row written from depth has.
+        # exchange observed as junctions. Seven are shapes a row written from
+        # depth alone has: two of the RHD deletion, one of each of three
+        # deletions of GYPB, two of the duplication from GYPB to GYPA.
         self.assertEqual(
             {token: len(forms) for token, forms in self.forms.items()},
             {
                 RHD_DELETION: 4,
-                GYPB_110KB: 1,
+                GYPB_110KB: 2,
                 GYPB_19KB: 1,
-                ("4", "143991719_del_103kb"): 1,  # GYPB*05N.02
-                ("4", "143858891_del_224kb"): 1,  # GYPB*05N.05
-                ("4", "143999961_dup_119kb"): 1,  # GYP*401.02
+                ("4", "143991719_del_103kb"): 2,  # GYPB*05N.02
+                ("4", "143858891_del_224kb"): 2,  # GYPB*05N.05
+                ("4", "143999961_dup_119kb"): 3,  # GYP*401.02
                 RHD_STRETCH_REPLACED: 1,
                 RHCE_STRETCH_GIVEN: 1,
             },

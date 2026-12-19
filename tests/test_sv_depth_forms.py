@@ -5,11 +5,12 @@ lies, so the shape such a row has for a definition is recorded on lines of
 its own kind: ``LOSS`` and ``GAIN``. A line of those kinds is fitted only by
 a depth-alone row, and a depth-alone row by no line of another kind.
 
-The forms file as shipped has two such lines, for the two shapes the
-whole-gene RHD deletion has as one loss row. It has no gain line; the one
-here is made up and given to the matcher directly. The rows are those of named samples in their short-read
-files (GRCh38), with INFO cut down to the fields the reader uses and the row
-ids shortened. Rows said to be made up are in no file measured.
+The forms file as shipped has seven such lines: two for the two shapes the
+whole-gene RHD deletion has as one loss row, and five at the glycophorin
+genes, which have a test file of their own. The rows are those of named
+samples in their short-read files (GRCh38), with INFO cut down to the fields
+the reader uses and the row ids shortened. Rows said to be made up are in no
+file measured.
 """
 
 import unittest
@@ -79,8 +80,9 @@ RHD_LOSS_LINES = (
     depth_form(RHD_DELETION, LOSS_FORM_KIND, "1", 25271073, 25331683, 11),
     depth_form(RHD_DELETION, LOSS_FORM_KIND, "1", 25273063, 25331683, 12),
 )
-# Made up: the shape of HG00651's row as a line. No gain shape is ruled yet.
-GYP_GAIN_LINE = depth_form(GYP_401_02, GAIN_FORM_KIND, "4", 143999879, 144119377, 4)
+# The shape of HG00651's row, as ruled on 19 December: line 16 of the forms
+# file as shipped, here given to the matcher with no other line.
+GYP_GAIN_LINE = depth_form(GYP_401_02, GAIN_FORM_KIND, "4", 143999879, 144119377, 16)
 
 
 def events(*rows):
@@ -127,7 +129,7 @@ class TestTheFormsFileTakesTheTwoKinds(unittest.TestCase):
         self.assertEqual((form.start_low, form.end_high, form.length_low),
                          (25273063, 25331683, 58620))
 
-    def test_the_shipped_file_has_the_two_loss_lines_of_the_rhd_deletion(self):
+    def test_the_shipped_file_has_seven_lines_recorded_from_depth_rows(self):
         defs = load_db_defs(prepare_db(), svtoken_col="GRCh38")
         shipped = load_forms(defs, "GRCh38")
         from_depth = [
@@ -147,6 +149,16 @@ class TestTheFormsFileTakesTheTwoKinds(unittest.TestCase):
                  60610, 60610, 228),
                 (RHD_DELETION, "LOSS", 12, 25273063, 25273063, 25331683, 25331683,
                  58620, 58620, 11),
+                ("143914828_del_110kb", "LOSS", 13, 143918160, 143918160,
+                 144022741, 144022741, 104581, 104581, 17),
+                ("143991719_del_103kb", "LOSS", 14, 143992550, 143992550,
+                 144094798, 144094798, 102248, 102248, 10),
+                ("143858891_del_224kb", "LOSS", 15, 143857904, 143857904,
+                 144082684, 144082684, 224780, 224780, 2),
+                (GYP_401_02, "GAIN", 16, 143999879, 143999879, 144119377,
+                 144119377, 119498, 119498, 6),
+                (GYP_401_02, "GAIN", 17, 144001867, 144001867, 144119377,
+                 144119377, 117510, 117510, 1),
             ],
         )
 
@@ -231,10 +243,10 @@ class TestTheMatcherReadsDepthRowsThroughDepthLines(unittest.TestCase):
         )
         self.assertEqual(self.matched(self.shipped, typed), set())
 
-    def test_made_up_a_gain_line_is_fitted_by_hg00651_and_not_by_a_typed_row(self):
+    def test_the_gain_line_alone_is_fitted_by_hg00651_and_not_by_a_typed_row(self):
         forms = {("4", GYP_401_02): (GYP_GAIN_LINE,)}
         self.assertEqual(
-            self.matched(forms, HG00651), {(GYP_401_02, "form(sv_forms.tsv:4)")}
+            self.matched(forms, HG00651), {(GYP_401_02, "form(sv_forms.tsv:16)")}
         )
         # HG00622's row claims a junction too and is read as a duplication: it
         # meets the criteria from the token and does not fit the gain line.

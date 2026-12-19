@@ -157,10 +157,23 @@ class TestALossIsMatchedToADeletionByItsExons(Matched):
 
 
 class TestAGainIsMatchedToADuplicationByItsExons(Matched):
-    def test_hg00651_is_matched_to_nothing_while_the_duplication_has_a_line(self):
-        # The line was recorded from typed rows; a depth row does not fit it,
-        # and a definition with a line is not matched by exons.
-        self.assertEqual(self.matched(HG00651), set())
+    def test_hg00651_is_matched_through_the_gain_line_not_by_its_exons(self):
+        # The duplication has been observed, so the row is matched through the
+        # line recorded from depth rows.
+        self.assertEqual(
+            self.matched(HG00651), {(GYP_401_02, "form(sv_forms.tsv:16)")}
+        )
+
+    def test_made_up_forms_file_with_the_typed_line_only_hg00651_matches_nothing(self):
+        # A depth row does not fit a line recorded from typed rows, and a
+        # definition with a line is not matched by exons.
+        typed_only = {
+            key: tuple(f for f in forms if f.row_kind == "DUP") if key[1] == GYP_401_02
+            else forms
+            for key, forms in self.shipped.items()
+        }
+        self.assertEqual(len(typed_only[("4", GYP_401_02)]), 1)
+        self.assertEqual(self.matched(HG00651, forms=typed_only), set())
 
     def test_made_up_forms_file_without_that_line_hg00651_is_matched_by_exons(self):
         self.assertEqual(
