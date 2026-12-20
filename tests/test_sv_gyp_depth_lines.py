@@ -60,7 +60,8 @@ HG01948 = depth_row(143857904, 144082684, "<DEL>", "0/1:1")
 HG00651 = depth_row(143999879, 144119377, "<DUP>", "./1:3")
 # NA18625: the same gain starting 1,988 bp later.
 NA18625 = depth_row(144001867, 144119377, "<DUP>", "./1:3")
-# HG02970 has three losses, none of them a recorded shape.
+# HG02970 has three losses; no one of them alone is a recorded shape. Two by
+# two they are, as runs of rows (test_sv_runs_of_loss_rows).
 HG02970 = (
     depth_row(143918160, 143990039, "<DEL>", "0/1:1"),
     depth_row(143992550, 144022741, "<DEL>", "1/1:0"),
@@ -119,8 +120,10 @@ class TestEachShapeIsMatchedThroughItsLine(unittest.TestCase):
             with self.subTest(row=row[2]):
                 self.assertEqual(self.matched(row, forms=typed_only), set())
 
-    def test_hg02970s_three_losses_are_matched_to_nothing(self):
-        self.assertEqual(self.matched(*HG02970), set())
+    def test_no_one_of_hg02970s_three_losses_is_matched_alone(self):
+        for row in HG02970:
+            with self.subTest(row=row[2]):
+                self.assertEqual(self.matched(row), set())
 
     def test_na20867_a_loss_does_not_fit_a_gain_line(self):
         self.assertEqual(self.matched(NA20867), set())
@@ -245,12 +248,13 @@ class TestThroughTheProgram(unittest.TestCase):
         (line,) = selected
         self.assertIn("matched_by=form(sv_forms.tsv:17) claim=D", line)
 
-    def test_hg02970_and_na20867_enter_nothing(self):
-        for rows in (HG02970, (NA20867,)):
-            genotypes, _, selected = self.run_rows(*rows)
-            self.assertEqual(selected, [])
-            self.assertEqual(genotypes["GYPB"], "GYPB*04/GYPB*04")
-            self.assertEqual(genotypes["GYP"], "GYP*00/GYP*00")
+    def test_na20867_and_each_of_hg02970s_losses_alone_enter_nothing(self):
+        for rows in ((NA20867,), *((row,) for row in HG02970)):
+            with self.subTest(row=rows[0][2], alt=rows[0][4]):
+                genotypes, _, selected = self.run_rows(*rows)
+                self.assertEqual(selected, [])
+                self.assertEqual(genotypes["GYPB"], "GYPB*04/GYPB*04")
+                self.assertEqual(genotypes["GYP"], "GYP*00/GYP*00")
 
 
 if __name__ == "__main__":

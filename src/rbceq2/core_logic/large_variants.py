@@ -343,6 +343,8 @@ FORM_BUILDS = ("GRCh37", "GRCh38")
 EXCHANGE_FORM_KIND = "BND"
 LOSS_FORM_KIND = "LOSS"  # recorded from rows that state a loss from depth alone
 GAIN_FORM_KIND = "GAIN"  # recorded from rows that state a gain from depth alone
+# The rows of a run cover at least four fifths (0.8 x) of the shape they fit.
+RUN_COVER_PARTS, RUN_COVER_OF = 4, 5
 FORM_ROW_KINDS = (
     "DEL",
     "DUP",
@@ -1136,6 +1138,19 @@ class SvMatcher:
     not entered from a depth row alone, and the pair is read from a loss and
     a gain together (``losses_and_gains_of_file``).
 
+    A loss written in pieces is matched as one loss. A run is two or more
+    loss rows from depth alone that follow one another among the sample's
+    loss rows, none overlapping the one before (``runs``); a gain row between
+    two of them does not end it. It fits a line recorded from loss rows where
+    its first start and its last end are inside the line's ranges, each
+    widened by ``FORM_MARGIN_BP``, and its rows together cover at least 0.8
+    of the line's length; no loss need be stated over the gaps between its
+    rows. It is read with the fewest copies lost on any of its rows and
+    carries every FILTER value of its rows (``run_of_rows``). A run is
+    compared with such lines alone: never with a token, and never by its
+    exons. Rows that fit no line together are each read on their own. Gains
+    are not read in runs.
+
     A row is evidence of an event in the sample only where the sample calls
     an alternate allele on it (``calls_an_alternate``). A file of several
     samples has a row for every event any of them has, and a sample without
@@ -1275,9 +1290,14 @@ class SvMatcher:
         difference in length alone. It is not matched by exons where the
         definition's token belongs to a pair.
 
+        A run of loss rows (``runs``) is matched through a line recorded from
+        loss rows alone, and only where its rows cover enough of the line
+        (``run_covers``).
+
         Args:
             db (SvDef): Database definition.
-            ev (SvEvent): Row of the file.
+            ev (SvEvent): Row of the file, or the one loss a run of its rows
+                states.
             in_a_pair (bool): Whether the definition's token belongs to a pair
                 of definitions (``pair_defs``). ``match`` works it out from
                 the definitions it is given; it is read for a depth row only.
@@ -1289,7 +1309,9 @@ class SvMatcher:
         row_length = self._length(ev)
         ways: list[tuple[int, int, SvForm | None, tuple[CodingExon, ...]]] = []
 
-        if same_kind(db.svtype, ev.svtype):
+        if ev.pieces:
+            pass  # a run is compared with recorded depth shapes alone
+        elif same_kind(db.svtype, ev.svtype):
             def_start, row_start = positions_to_compare(
                 db.svtype, db.pos, db.length, ev.svtype, ev.pos, ev.end
             )
@@ -1306,6 +1328,8 @@ class SvMatcher:
                 ways.append((0, abs(row_length - db.length), None, held))
 
         for form in self.forms.get((db.chrom, db.raw), ()):
+            if ev.pieces and not run_covers(form, ev):
+                continue
             if fits_form(form, form_kind_of_row(ev), ev.pos, ev.end, row_length):
                 ways.append(
                     (
@@ -1348,6 +1372,10 @@ class SvMatcher:
         its exons to a definition whose token belongs to a pair among the
         definitions given (``pair_defs``).
 
+        The runs of loss rows of the file (``runs``) are matched beside its
+        rows, each as the one loss it states. A match on a run has that loss
+        as its row, and the loss names the rows it is made of (``pieces``).
+
         Where rows at the same distance state different evidence, a row
         written exactly as the definition's token (same position, REF and ALT)
         is taken: it is the definition's own row, already in the variant table
@@ -1372,7 +1400,8 @@ class SvMatcher:
         """
         results: list[MatchResult] = []
         ev_by_chrom: dict[str, list[SvEvent]] = {}
-        for ev in events:
+        events = list(events)
+        for ev in (*events, *self.runs(events)):
             ev_by_chrom.setdefault(ev.chrom, []).append(ev)
 
         db_defs = list(db_defs)
@@ -1466,6 +1495,61 @@ class SvMatcher:
             )
 
         return sorted(selected, key=lambda r: (r.db.chrom, r.db.pos, r.distance))
+
+    def runs(self, events: Iterable[SvEvent]) -> list[SvEvent]:
+        """Give the runs of loss rows that have the edges of a recorded shape.
+
+        The rows that state a loss from depth alone in the sample are put in
+        order of position, chromosome by chromosome. A row on which the
+        sample calls no alternate allele states no loss in it and is left
+        out. A run is two or more of these rows that follow one another, none
+        starting before the end of the one before: a loss that overlaps the
+        one before ends a run. A gain row is not looked at, so one that lies
+        between two losses does not end a run and gives it nothing.
+
+        A run is given where its first start and its last end are each inside
+        the ranges of one line recorded from loss rows, widened by
+        ``FORM_MARGIN_BP``. Whether its rows cover enough of that line is
+        tested when it is matched (``fit``).
+
+        Args:
+            events (Iterable[SvEvent]): The rows of one file.
+
+        Returns:
+            list[SvEvent]: Each run as the one loss it states
+            (``run_of_rows``), in order of chromosome and position.
+        """
+        by_chrom: dict[str, list[SvEvent]] = {}
+        for row in events:
+            if depth_direction(row) == LOSS and copies_lost(row) >= 1:
+                by_chrom.setdefault(row.chrom, []).append(row)
+        shapes: dict[str, list[SvForm]] = {}
+        for (chrom, _token), forms in self.forms.items():
+            for form in forms:
+                if form.row_kind == LOSS_FORM_KIND:
+                    shapes.setdefault(chrom, []).append(form)
+
+        found: dict[tuple[str, int, int], list[SvEvent]] = {}
+        for chrom, rows in by_chrom.items():
+            rows.sort(key=lambda row: (row.pos, row.end, row.id, row.alt))
+            for form in shapes.get(chrom, ()):
+                for first, start in enumerate(rows):
+                    if not _inside_widened(
+                        start.pos, form.start_low, form.start_high
+                    ):
+                        continue
+                    last = first
+                    while (
+                        last + 1 < len(rows)
+                        and rows[last + 1].pos >= rows[last].end
+                    ):
+                        last += 1
+                        if _inside_widened(
+                            rows[last].end, form.end_low, form.end_high
+                        ):
+                            found[(chrom, first, last)] = rows[first : last + 1]
+        stated = (run_of_rows(found[key]) for key in sorted(found))
+        return [run for run in stated if run is not None]
 
     def _with_depth_rows(
         self, chosen: MatchResult, depth_matches: Iterable[MatchResult]
@@ -1851,6 +1935,9 @@ class SvEvent:
         sample_fmt (str): Raw FORMAT column for single-sample VCFs.
         sample_value (str): Raw sample value column for single-sample VCFs.
         filter_value (str): Source row FILTER labels, or '.' if unavailable.
+        pieces (tuple[SvEvent, ...]): Empty for a row of the file. For the one
+            loss a run of loss rows states (``run_of_rows``), those rows in
+            order of position.
     """
 
     chrom: str
@@ -1868,6 +1955,7 @@ class SvEvent:
     sample_fmt: str = "."
     sample_value: str = "."
     filter_value: str = "."
+    pieces: tuple["SvEvent", ...] = ()
 
     @property
     def size(self) -> int:
@@ -3667,6 +3755,242 @@ def copies_gained(event: "SvEvent") -> int:
     except ValueError:
         return called
     return int(extra) if extra >= 1 and extra == int(extra) else 0
+
+
+def genotype_of_run(rows: Iterable["SvEvent"]) -> tuple[str, str] | None:
+    """Give the genotype and phase set of the one loss a run of rows states.
+
+    The run is read with the fewest copies lost on any of its rows. A stretch
+    lost on one copy throughout and on both copies in part is one loss on one
+    copy; what the part has lost beyond that is left to another reading. The
+    genotype has as many alleles as the rows' genotypes have.
+
+    It is phased only where every row is phased in one phase set, the rows
+    with the fewest copies call their alternate alleles at the same places,
+    and every other row calls one at those places too.
+
+    Args:
+        rows (Iterable[SvEvent]): The loss rows of the run.
+
+    Returns:
+        tuple[str, str] | None: The genotype and its phase set (``.`` if
+        unphased). None where there is no row, a row calls no alternate
+        allele, or the rows' genotypes differ in their number of alleles.
+
+    Example:
+        >>> def loss(sample, pos=25271073, end=25283065):
+        ...     return SvEvent(
+        ...         chrom="1", pos=pos, end=end, svtype="CNV", svlen=0,
+        ...         alt="<DEL>", id="r", qual="50", variant="v", info={},
+        ...         sample_fmt="GT:CN:PS", sample_value=sample,
+        ...     )
+        >>> genotype_of_run([loss("0/1:1:."), loss("1/1:0:."), loss("0/1:1:.")])
+        ('0/1', '.')
+        >>> genotype_of_run([loss("1/1:0:."), loss("1/1:0:.")])
+        ('1/1', '.')
+        >>> genotype_of_run([loss("1|0:1:7"), loss("1|1:0:7")])
+        ('1|0', '7')
+        >>> genotype_of_run([loss("1|0:1:7"), loss("0|1:1:7")])
+        ('0/1', '.')
+        >>> genotype_of_run([loss("0/1:1:."), loss("./.:.:.")]) is None
+        True
+        >>> genotype_of_run([loss("0/1:1:."), loss("1:0:.")]) is None
+        True
+    """
+    held = list(rows)
+    written = [_genotype_alleles(row) for row in held]
+    if not held or len({len(alleles) for alleles in written}) != 1:
+        return None
+    lost = [copies_lost(row) for row in held]
+    copies = min(lost)
+    if copies < 1:
+        return None
+
+    def places(alleles: list[str]) -> tuple[bool, ...]:
+        return tuple(allele not in ("", ".", "0") for allele in alleles)
+
+    values = [_sample_values(row) for row in held]
+    phase_sets = {(value.get("PS", ".").strip() or ".") for value in values}
+    fewest = {places(alleles) for alleles, n in zip(written, lost) if n == copies}
+    if (
+        all("|" in value.get("GT", "") for value in values)
+        and len(phase_sets) == 1
+        and "." not in phase_sets
+        and len(fewest) == 1
+    ):
+        (at,) = fewest
+        if all(
+            called or not wanted
+            for alleles in written
+            for called, wanted in zip(places(alleles), at)
+        ):
+            return ("|".join("1" if place else "0" for place in at), phase_sets.pop())
+    return ("/".join(["0"] * (len(written[0]) - copies) + ["1"] * copies), ".")
+
+
+def run_of_rows(rows: Iterable["SvEvent"]) -> "SvEvent | None":
+    """Give the one loss that a run of loss rows states together.
+
+    The loss runs from the start of the first row to the end of the last. Its
+    genotype is the one ``genotype_of_run`` reads; its FILTER is ``PASS``
+    when every row passes and otherwise every other value the rows carry
+    (``filter_of_rows``). It writes the claim its rows write where they all
+    write the same one. It is written ``<chrom>:<first start>_loss_<last
+    end>`` in the variant table and names its rows as ``pieces``.
+
+    Args:
+        rows (Iterable[SvEvent]): Two or more loss rows from depth alone, in
+            order of position.
+
+    Returns:
+        SvEvent | None: The loss, or None where there are fewer than two rows
+        or the rows give no one genotype (``genotype_of_run``).
+
+    Example:
+        >>> def loss(pos, end, sample, filter_value="PASS"):
+        ...     return SvEvent(
+        ...         chrom="1", pos=pos, end=end, svtype="CNV", svlen=0,
+        ...         alt="<DEL>", id=f"r{pos}", qual="50", variant="v",
+        ...         info={"SVCLAIM": "D"}, sample_fmt="GT:CN", sample_value=sample,
+        ...         filter_value=filter_value,
+        ...     )
+        >>> run = run_of_rows([
+        ...     loss(25271073, 25283065, "0/1:1"),
+        ...     loss(25288042, 25331683, "0/1:1", "q10"),
+        ... ])
+        >>> run.variant, run.pos, run.end, run.sample_value, run.filter_value
+        ('1:25271073_loss_25331683', 25271073, 25331683, '0/1:.', 'q10')
+        >>> depth_direction(run), len(run.pieces), bases_of_run(run)
+        ('loss', 2, 55633)
+        >>> run_of_rows([loss(25271073, 25331683, "0/1:1")]) is None
+        True
+    """
+    held = tuple(rows)
+    read = genotype_of_run(held)
+    if len(held) < 2 or read is None:
+        return None
+    genotype, phase_set = read
+    first, last = held[0], held[-1]
+    claims = {claim_of(row.info) for row in held}
+    return SvEvent(
+        chrom=first.chrom,
+        pos=first.pos,
+        end=last.end,
+        svtype=COPY_NUMBER_KIND,
+        svlen=0,
+        alt="<DEL>",
+        id=";".join(row.id for row in held),
+        qual=".",
+        variant=f"{first.chrom}:{first.pos}_{LOSS}_{last.end}",
+        info={CLAIM_KEY: claims.pop()} if len(claims) == 1 and "" not in claims else {},
+        sample_fmt="GT:PS",
+        sample_value=f"{genotype}:{phase_set}",
+        filter_value=filter_of_rows(held),
+        pieces=held,
+    )
+
+
+def bases_of_run(run: "SvEvent") -> int:
+    """Give how many bases the rows of a run cover: the sum of their stretches."""
+    return sum(piece.end - piece.pos for piece in run.pieces)
+
+
+def run_covers(form: SvForm, run: "SvEvent") -> bool:
+    """Decide whether the rows of a run cover enough of a recorded shape.
+
+    They do where together they cover at least 0.8 of the line's length
+    (limit inclusive, in whole numbers). Where a line records a range of
+    lengths, the longest is the one compared. Without this test a short loss
+    at each end of a shape would be read as the whole of it.
+
+    Example:
+        >>> form = SvForm(
+        ...     build="GRCh38", chrom="1", token="25272547_DEL_59419",
+        ...     row_kind="LOSS", start_low=25271073, start_high=25271073,
+        ...     end_low=25331683, end_high=25331683, length_low=60610,
+        ...     length_high=60610, carriers=248, examples="HG00129",
+        ...     input_kind="short reads, depth", ruled="2026-12-17", note="",
+        ...     line=11,
+        ... )
+        >>> def run(*stretches):
+        ...     return run_of_rows(
+        ...         SvEvent(
+        ...             chrom="1", pos=pos, end=end, svtype="CNV", svlen=0,
+        ...             alt="<DEL>", id="r", qual="50", variant="v", info={},
+        ...             sample_fmt="GT", sample_value="0/1",
+        ...         )
+        ...         for pos, end in stretches
+        ...     )
+        >>> run_covers(form, run((25271073, 25283065), (25292012, 25331683)))
+        True
+        >>> run_covers(form, run((25271073, 25283065), (25295188, 25331683)))
+        False
+    """
+    return RUN_COVER_OF * bases_of_run(run) >= RUN_COVER_PARTS * form.length_high
+
+
+def describe_run(run: "SvEvent") -> str:
+    """Write the rows of a run for the debug record, joined by ``+``."""
+    return "+".join(describe_depth_row(piece) for piece in run.pieces)
+
+
+def runs_short_of_copies(
+    matches: Iterable[MatchResult], pairs: Iterable["LossAndGainMatch"]
+) -> list[MatchResult]:
+    """Give the matched runs whose rows have fewer copies lost than is asked.
+
+    Every reading of a loss row takes copies from it. A row matched alone
+    takes all it has lost. A run takes, from each of its rows, the copies the
+    run is read with, so a row that has lost more keeps the rest for one
+    other reading. A loss and a gain matched to a pair of definitions take
+    the copies of their genotype from the loss row. A depth row or run that
+    agrees with a typed row counts as a reading too.
+
+    Where the readings of a row ask for more copies than it has lost, every
+    run that holds the row is given here, to be left out; the other readings
+    stand.
+
+    Args:
+        matches (Iterable[MatchResult]): The matches to be entered, one for
+            each row or run (``select_best_per_vcf``).
+        pairs (Iterable[LossAndGainMatch]): The losses and gains matched to
+            pairs of definitions (``losses_and_gains_of_file``).
+
+    Returns:
+        list[MatchResult]: The matches on runs to leave out, in the order
+        given.
+    """
+
+    def key(row: SvEvent) -> tuple:
+        return (row.chrom, row.pos, row.end, row.alt, row.id)
+
+    def called(genotype: str) -> int:
+        return sum(
+            1 for allele in re.split(r"[/|]", genotype) if allele not in ("", ".", "0")
+        )
+
+    asked: Counter = Counter()
+    has: dict[tuple, int] = {}
+
+    def take(row: SvEvent, copies: int) -> None:
+        asked[key(row)] += copies
+        has[key(row)] = copies_lost(row)
+
+    held = list(matches)
+    for match in held:
+        for event in (match.vcf, *match.agreeing):
+            if depth_direction(event) != LOSS:
+                continue
+            copies = copies_lost(event)
+            for row in event.pieces or (event,):
+                take(row, copies)
+    for pair in pairs:
+        take(pair.loss, called(pair.genotype))
+    return [
+        match
+        for match in held
+        if any(asked[key(row)] > has[key(row)] for row in match.vcf.pieces)
+    ]
 
 
 def pair_defs(db_defs: Iterable[SvDef], exons: CodingExons) -> list[ExchangeDef]:

@@ -68,6 +68,7 @@ from rbceq2.core_logic.large_variants import (
     describe_depth_row,
     describe_exons,
     describe_join,
+    describe_run,
     exchanges_of_file,
     filter_of_rows,
     genotype_of_gain,
@@ -77,6 +78,7 @@ from rbceq2.core_logic.large_variants import (
     losses_and_gains_of_file,
     pair_defs,
     read_windows,
+    runs_short_of_copies,
     SvMatcher,
     select_best_per_vcf,
 )
@@ -626,6 +628,27 @@ def find_hits(
     )
     matches = matcher.match(db_defs, events)
     best = select_best_per_vcf(matches)
+    # A stretch of one gene replaced by a stretch of another, read from depth:
+    # a loss and a gain with no junction. Entered further down; worked out
+    # here because a loss row can also be one of a run of loss rows.
+    depth_pairs = losses_and_gains_of_file(
+        pair_defs(db_defs, matcher.exons), events, matcher.exons
+    )
+    # A run of loss rows takes copies from each of its rows. Where its rows
+    # have fewer copies lost than every reading asks of them, it is left out.
+    short_of_copies = runs_short_of_copies(best, depth_pairs.matches)
+    for match in short_of_copies:
+        logger.debug(
+            f"SV run of loss rows not entered, a row has fewer copies lost "
+            f"than is asked of it: sample={vcf.sample} "
+            f"database={match.vcf.chrom}:{match.db.raw} "
+            f"rows={describe_run(match.vcf)} matched_by={match.matched_by}"
+        )
+    best = [
+        match
+        for match in best
+        if not any(match is short for short in short_of_copies)
+    ]
     var_map = {}
     selected_sv_filters: dict[str, str] = {}
     # Tokens entered through an exchange. The stretch an exchange replaces is not
@@ -659,13 +682,17 @@ def find_hits(
             # A row that writes a claim (depth, a junction or both) says so.
             claim = claim_of(match.vcf.info)
             claim_written = f" claim={claim}" if claim else ""
+            # A loss written in pieces names the rows it was read from.
+            rows_written = (
+                f" rows={describe_run(match.vcf)}" if match.vcf.pieces else ""
+            )
             logger.debug(
                 f"Selected SV evidence: sample={vcf.sample} database={db_token} "
                 f"source={match.variant} POS={match.vcf.pos} END={match.vcf.end} "
                 f"SVLEN={match.vcf.svlen} GT={metrics.get('GT', '.')} "
                 f"PS={metrics['PS']} FILTER={match.vcf.filter_value} "
                 f"matched_by={match.matched_by}"
-                f"{claim_written}{gain_read}"
+                f"{claim_written}{gain_read}{rows_written}"
             )
             # A depth row matched to the same definition is not entered: the
             # typed row has the breakpoints. It gave the same genotype.
@@ -675,6 +702,7 @@ def find_hits(
                     f"sample={vcf.sample} database={db_token} "
                     f"{describe_depth_row(depth_row)} "
                     f"FILTER={depth_row.filter_value}"
+                    + (f" rows={describe_run(depth_row)}" if depth_row.pieces else "")
                 )
 
     # Exchanges between two facing genes, assembled from the file's junctions.
@@ -716,14 +744,10 @@ def find_hits(
                 f"{';'.join(describe_join(other) for other in could) or 'none'}"
             )
 
-    # A stretch of one gene replaced by a stretch of another, read from depth:
-    # a loss and a gain with no junction. Depth rows and junctions are each
-    # read on their own; neither completes the other. Every match, every match
-    # set aside and every loss and gain that match nothing is written to the
-    # debug record.
-    depth_pairs = losses_and_gains_of_file(
-        pair_defs(db_defs, matcher.exons), events, matcher.exons
-    )
+    # The losses and gains matched to pairs of definitions (worked out above).
+    # Depth rows and junctions are each read on their own; neither completes
+    # the other. Every match, every match set aside and every loss and gain
+    # that match nothing is written to the debug record.
 
     def alleles_called(genotype: str) -> list[str]:
         return sorted(genotype.replace("|", "/").split("/"))
