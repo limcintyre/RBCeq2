@@ -67,7 +67,8 @@ HG01597_ORDINARY_ROW = ("chrX", 2748343, ".", "G", "C", "57", "PASS", ".", "GT",
 # HG00651: the duplication from GYPB to GYPA as depth alone writes it.
 HG00651 = depth_row("chr4", 143999879, 144119377, "<DUP>", "./1:3")
 # HG01990, and the same row in HG03470: a loss of RHD exons 1 to 9, with no
-# gain in RHCE facing it.
+# gain in RHCE facing it. The third depth shape recorded for the whole-gene
+# RHD deletion.
 HG01990 = depth_row("chr1", 25271073, 25323028, "<DEL>", "0/1:1")
 # The ordinary row HG01990 has at 25,317,062, called on both copies.
 HG01990_ORDINARY_ROW = ("chr1", 25317062, ".", "T", "C", "50", "PASS", ".", "GT", "1/1")
@@ -190,17 +191,17 @@ class TestAGainIsMatchedToADuplicationByItsExons(Matched):
 
 class TestADefinitionWithALineIsNotMatchedByExons(Matched):
     # Made up: the whole-gene RHD deletion as a loss that starts 400 bp before
-    # its first recorded shape, outside the margin of both shapes. It holds RHD
+    # its first recorded shape, outside the margin of every shape. It holds RHD
     # exons 1 to 10 and is 1,591 bp longer than the definition.
-    OUTSIDE_BOTH_SHAPES = depth_row("chr1", 25270673, 25331683, "<DEL>", "0/1:1")
+    OUTSIDE_EVERY_SHAPE = depth_row("chr1", 25270673, 25331683, "<DEL>", "0/1:1")
 
-    def test_made_up_a_loss_outside_both_shapes_is_matched_to_nothing(self):
-        self.assertEqual(self.matched(self.OUTSIDE_BOTH_SHAPES), set())
+    def test_made_up_a_loss_outside_every_shape_is_matched_to_nothing(self):
+        self.assertEqual(self.matched(self.OUTSIDE_EVERY_SHAPE), set())
 
     def test_made_up_forms_file_without_its_lines_the_same_row_is_matched(self):
         self.assertEqual(
             self.matched(
-                self.OUTSIDE_BOTH_SHAPES, forms=self.without_lines_of(RHD_DELETION)
+                self.OUTSIDE_EVERY_SHAPE, forms=self.without_lines_of(RHD_DELETION)
             ),
             {(RHD_DELETION, "best_guess_exons(RHD:1-10)")},
         )
@@ -219,8 +220,12 @@ class TestHalfOfAPairIsNotEnteredFromADepthRowAlone(Matched):
         self.assertEqual(in_a_pair[RHD_01N_02_DELETION], ("RHD*01N.02",))
         self.assertEqual(in_a_pair[RHD_01N_04_DELETION], ("RHD*01N.04",))
 
-    def test_hg01990_a_loss_of_exons_1_to_9_is_matched_to_nothing(self):
-        self.assertEqual(self.matched(HG01990), set())
+    def test_hg01990_a_loss_of_exons_1_to_9_is_matched_by_its_recorded_shape_alone(self):
+        # The whole-gene deletion by the line recorded for this shape; the
+        # deletion token of RHD*01N.02, whose exons it holds, is not entered.
+        self.assertEqual(
+            self.matched(HG01990), {(RHD_DELETION, "form(sv_forms.tsv:18)")}
+        )
 
     def test_hg00173_and_hg04039_a_loss_of_exons_3_to_9_is_matched_to_nothing(self):
         self.assertEqual(self.matched(HG00173), set())
@@ -343,10 +348,18 @@ class TestThroughTheProgram(unittest.TestCase):
         genotypes, _, _ = self.run_rows(HG01597)
         self.assertEqual(genotypes["XG"], "XG*01/XG*01N.03")
 
-    def test_hg01990_no_token_is_entered_and_rhd_is_as_before(self):
+    def test_hg01990_the_whole_gene_deletion_is_entered_by_its_recorded_shape(self):
         genotypes, _, selected = self.run_rows(HG01990, HG01990_ORDINARY_ROW)
-        self.assertEqual(selected, [])
-        self.assertEqual(genotypes["RHD"], "RHD*01/RHD*01")
+        self.assertEqual(
+            selected,
+            [
+                "Selected SV evidence: sample=named_sample "
+                "database=1:25272547_DEL_59419 source=1:25271073_cnv_51kb "
+                "POS=25271073 END=25323028 SVLEN=-51955 GT=0/1 PS=. FILTER=PASS "
+                "matched_by=form(sv_forms.tsv:18) claim=D"
+            ],
+        )
+        self.assertEqual(genotypes["RHD"], "RHD*01/RHD*01N.01")
 
 
 if __name__ == "__main__":

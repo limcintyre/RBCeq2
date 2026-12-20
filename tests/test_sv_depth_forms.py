@@ -5,9 +5,11 @@ lies, so the shape such a row has for a definition is recorded on lines of
 its own kind: ``LOSS`` and ``GAIN``. A line of those kinds is fitted only by
 a depth-alone row, and a depth-alone row by no line of another kind.
 
-The forms file as shipped has seven such lines: two for the two shapes the
+The forms file as shipped has nine such lines: four for the shapes the
 whole-gene RHD deletion has as one loss row, and five at the glycophorin
-genes, which have a test file of their own. The rows are those of named
+genes, which have a test file of their own. The two RHD shapes that end
+short of the gene's last exons have a test file of their own too; the tests
+here use the first two. The rows are those of named
 samples in their short-read files (GRCh38), with INFO cut down to the fields
 the reader uses and the row ids shortened. Rows said to be made up are in no
 file measured.
@@ -129,7 +131,7 @@ class TestTheFormsFileTakesTheTwoKinds(unittest.TestCase):
         self.assertEqual((form.start_low, form.end_high, form.length_low),
                          (25273063, 25331683, 58620))
 
-    def test_the_shipped_file_has_seven_lines_recorded_from_depth_rows(self):
+    def test_the_shipped_file_has_nine_lines_recorded_from_depth_rows(self):
         defs = load_db_defs(prepare_db(), svtoken_col="GRCh38")
         shipped = load_forms(defs, "GRCh38")
         from_depth = [
@@ -149,6 +151,10 @@ class TestTheFormsFileTakesTheTwoKinds(unittest.TestCase):
                  60610, 60610, 228),
                 (RHD_DELETION, "LOSS", 12, 25273063, 25273063, 25331683, 25331683,
                  58620, 58620, 11),
+                (RHD_DELETION, "LOSS", 18, 25271073, 25271073, 25323028, 25323028,
+                 51955, 51955, 2),
+                (RHD_DELETION, "LOSS", 19, 25271073, 25271073, 25316538, 25316538,
+                 45465, 45465, 4),
                 ("143914828_del_110kb", "LOSS", 13, 143918160, 143918160,
                  144022741, 144022741, 104581, 104581, 17),
                 ("143991719_del_103kb", "LOSS", 14, 143992550, 143992550,

@@ -44,6 +44,7 @@ EXCHANGE_4_TO_7 = ("1:25300945_DEL_5784", "1:25385710_INS_6431")
 GYPB_05N_01 = "143914828_del_110kb"
 GYPB_05N_02 = "143991719_del_103kb"
 LINE_11 = "form(sv_forms.tsv:11)"
+LINE_18 = "form(sv_forms.tsv:18)"
 
 
 def depth_row(pos, end, alt, sample, filter_value="PASS", chrom="chr1"):
@@ -101,7 +102,9 @@ HG02970 = (
     loss(143992550, 144022741, "1/1:0", chrom="chr4"),
     loss(144028393, 144094798, chrom="chr4"),
 )
-# HG00173: starts at the shape's start and ends 6,655 bp short of its end.
+# HG00173: starts at the first shape's start and ends 6,655 bp short of its end.
+# The first two rows are the third shape recorded for the deletion, which ends
+# at 25,323,028; the third row is read on its own.
 HG00173 = (
     loss(25271073, 25283065),
     loss(25288042, 25323028),
@@ -263,10 +266,15 @@ class TestWhichRowsMakeARun(Matched):
             for run in self.matcher.runs(events(*rows))
         ]
 
-    def test_hg00173_hg01883_hg03109_and_hg02283_fit_no_shape(self):
+    def test_hg00173_its_first_two_rows_fit_the_shape_that_ends_after_exon_9(self):
+        self.assertEqual(
+            self.runs(*HG00173), [[(25271073, 25283065), (25288042, 25323028)]]
+        )
+        self.assertEqual(self.matched(*HG00173), {(RHD_DELETION, LINE_18)})
+
+    def test_hg01883_hg03109_and_hg02283_fit_no_shape(self):
         for sample, rows in (
-            ("HG00173", HG00173), ("HG01883", HG01883),
-            ("HG03109", HG03109), ("HG02283", HG02283),
+            ("HG01883", HG01883), ("HG03109", HG03109), ("HG02283", HG02283),
         ):
             with self.subTest(sample=sample):
                 self.assertEqual(self.runs(*rows), [])
@@ -565,10 +573,18 @@ class TestThroughTheProgram(unittest.TestCase):
                     line,
                 )
 
-    def test_hg00173_enters_nothing(self):
-        genotypes, _, selected, _ = self.run_rows(*HG00173)
-        self.assertEqual(selected, [])
-        self.assertEqual(genotypes["RHD"], "RHD*10.00/RHD*10.00")
+    def test_hg00173_the_deletion_is_entered_from_its_first_two_rows(self):
+        genotypes, _, selected, left_out = self.run_rows(*HG00173)
+        self.assertEqual(left_out, [])
+        self.assertEqual(genotypes["RHD"], "RHD*01N.01/RHD*10.00")
+        (line,) = selected
+        self.assertIn(
+            " source=1:25271073_loss_25323028 POS=25271073 END=25323028 SVLEN=0 "
+            "GT=0/1 PS=. FILTER=PASS matched_by=form(sv_forms.tsv:18) claim=D "
+            "rows=loss=1:25271073-25283065(GT=0/1,CN=1)"
+            "+loss=1:25288042-25323028(GT=0/1,CN=1)",
+            line,
+        )
 
     def test_hg02283_the_exchange_is_entered_as_before_and_no_run(self):
         _, _, selected, left_out = self.run_rows(*HG02283)
