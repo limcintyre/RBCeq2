@@ -182,6 +182,20 @@ Where the junctions and the depth rows of one file name the same pair, it is
 entered once, from the junctions; the sample is refused if the two give different
 genotypes.
 
+A whole-gene RHD deletion on one chromosome beside a stretch of RHD given to RHCE
+on the other writes no gain in depth: the deletion takes the copy the exchange
+adds. The loss rows at RHD leave the stretch out, and RHCE has a loss over the
+stretch replaced. Loss rows at RHD that begin at the start of a recorded shape of
+the deletion, or end at its end, are read as the deletion where a loss at RHCE
+holds the coding exon of the same number for every RHD coding exon they leave out;
+RHD exon 10 need be held by neither. The deletion has the fewest copies lost on any
+of its RHD rows, a row whose exons a loss at RHCE holds being counted first with
+the copies lost there, up to the most on any other row. It carries the FILTER
+values of the RHCE loss only where it is read through that loss. The RHCE loss and
+the stretch of RHD left out, or with fewer copies lost, are then matched to a pair
+of definitions as a loss and a gain are; where no pair is defined nothing is
+entered for the exchange.
+
 Where a typed row and a depth row are matched to one definition and the sample
 calls an alternate allele on both, the typed row is the evidence, since it has the
 breakpoints. The depth row must give the same genotype, an allele it leaves

@@ -153,14 +153,29 @@ class TestARowMatchedToNothingIsNamed(ThroughTheProgram):
         )
         self.assertEqual(genotypes["RHD"], "RHD*10.00/RHD*10.00")
 
-    def test_na12766_both_losses(self):
+    def test_na12766_the_loss_at_rhce_and_not_the_rhd_row_entered(self):
+        # The RHD row is entered as the deletion, read through the loss at
+        # RHCE. No pair of definitions replaces RHCE exons 2 to 9, so that
+        # loss is matched to nothing.
         _, named = self.run_rows(*NA12766)
+        self.assertEqual(
+            named,
+            [
+                "loss=1:25366423-25410249(RHCE:2-9,GT=0/1,CN=1) SVLEN=-43826 "
+                "FILTER=PASS claim=D",
+            ],
+        )
+
+    def test_made_up_na12766s_two_losses_with_rhce_exon_2_kept(self):
+        # The loss at RHCE stops before exon 2, so RHD exon 2 is left out and
+        # lost nowhere: neither row is read.
+        _, named = self.run_rows(NA12766[0], loss(25366423, 25405000))
         self.assertEqual(
             named,
             [
                 "loss=1:25271073-25283065(RHD:1,GT=0/1,CN=1) SVLEN=-11992 "
                 "FILTER=PASS claim=D",
-                "loss=1:25366423-25410249(RHCE:2-9,GT=0/1,CN=1) SVLEN=-43826 "
+                "loss=1:25366423-25405000(RHCE:3-9,GT=0/1,CN=1) SVLEN=-38577 "
                 "FILTER=PASS claim=D",
             ],
         )
@@ -206,7 +221,7 @@ class TestARowMatchedToNothingIsNamed(ThroughTheProgram):
     def test_the_line_is_the_same_with_no_filter_and_changes_no_cell(self):
         for flags in ((), ("--no_filter",)):
             with self.subTest(flags=flags):
-                genotypes, named = self.run_rows(*NA12766, flags=flags)
+                genotypes, named = self.run_rows(*NA20867, flags=flags)
                 self.assertEqual(len(named), 2)
                 self.assertEqual(genotypes["RHD"], "RHD*10.00/RHD*10.00")
 

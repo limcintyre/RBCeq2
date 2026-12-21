@@ -787,6 +787,25 @@ class CodingExons:
             sorted({e.gene for found in self._by_chrom.values() for e in found})
         )
 
+    def of_gene(self, gene: str) -> tuple[CodingExon, ...]:
+        """Give every coding exon of one gene, in order of position.
+
+        Example:
+            >>> exons = CodingExons("GRCh38", [
+            ...     CodingExon("1", 25284573, 25284759, "RHD", 2),
+            ...     CodingExon("1", 25272548, 25272695, "RHD", 1),
+            ...     CodingExon("1", 25408683, 25408869, "RHCE", 2),
+            ... ])
+            >>> [e.number for e in exons.of_gene("RHD")], exons.of_gene("XK")
+            ([1, 2], ())
+        """
+        return tuple(
+            exon
+            for found in self._by_chrom.values()
+            for exon in found
+            if exon.gene == gene
+        )
+
     def touched(self, chrom: str, first: int, last: int) -> tuple[CodingExon, ...]:
         """Give the coding exons with at least one base in a stretch.
 
@@ -1068,6 +1087,11 @@ class MatchResult:
             depth alone, were matched to the same definition and give the
             genotype this row gives. They are not entered; the debug record
             names them. Empty where there is none.
+        beside (tuple[SvEvent, ...]): The loss rows in the facing gene that a
+            whole-gene deletion was read through
+            (``deletions_beside_exchanges``). Empty otherwise.
+        beside_exons (tuple[CodingExon, ...]): The coding exons those rows
+            hold in the facing gene.
     """
 
     db: SvDef
@@ -1079,15 +1103,24 @@ class MatchResult:
     form: SvForm | None = None
     exons: tuple[CodingExon, ...] = ()
     agreeing: tuple[SvEvent, ...] = ()
+    beside: tuple[SvEvent, ...] = ()
+    beside_exons: tuple[CodingExon, ...] = ()
 
     @property
     def matched_by(self) -> str:
         """Say how the row was matched, for the debug record.
 
         Returns:
-            str: ``token``; the forms file and line of the form it fitted; or
+            str: ``token``; the forms file and line of the form it fitted,
+            followed by ``+lost_beside(...)`` with the exons lost in the
+            facing gene where it was read through such a loss; or
             ``best_guess_exons(...)`` with the coding exons it was matched by.
         """
+        if self.form is not None and self.beside:
+            return (
+                f"form({FORMS_FILE}:{self.form.line})"
+                f"+lost_beside({describe_exons(self.beside_exons)})"
+            )
         if self.form is not None:
             return f"form({FORMS_FILE}:{self.form.line})"
         if self.exons:
@@ -3944,7 +3977,9 @@ def runs_short_of_copies(
     run is read with, so a row that has lost more keeps the rest for one
     other reading. A loss and a gain matched to a pair of definitions take
     the copies of their genotype from the loss row. A depth row or run that
-    agrees with a typed row counts as a reading too.
+    agrees with a typed row counts as a reading too. A row with fewer copies
+    lost than its run is read with gives what it has: the rest was counted
+    from a loss in the facing gene (``deletions_beside_exchanges``).
 
     Where the readings of a row ask for more copies than it has lost, every
     run that holds the row is given here, to be left out; the other readings
@@ -3984,7 +4019,7 @@ def runs_short_of_copies(
                 continue
             copies = copies_lost(event)
             for row in event.pieces or (event,):
-                take(row, copies)
+                take(row, min(copies, copies_lost(row)))
     for pair in pairs:
         take(pair.loss, called(pair.genotype))
     return [
@@ -4400,6 +4435,458 @@ def losses_and_gains_of_file(
         matches=tuple(kept),
         set_aside=tuple(match for match in found if match not in kept),
         unmatched=tuple(unmatched),
+    )
+
+
+# A whole-gene deletion beside an exchange into the gene that faces it, read
+# from depth. Each entry names the gene deleted, the gene that receives the
+# exchange, and the coding exons of the deleted gene that neither gene's rows
+# need hold: the depth rows of the measured carriers end before RHD exon 10
+# whether or not an exchange is there.
+DELETED_BESIDE_EXCHANGE = (("RHD", "RHCE", (10,)),)
+KEPT = "kept"
+
+
+@dataclass(slots=True, frozen=True)
+class LossBesideDeletionMatch:
+    """A loss in one gene matched to a pair of definitions beside a deletion.
+
+    Beside a whole-gene deletion, a stretch of the deleted gene given to the
+    gene that faces it writes no gain: the deletion takes the copy the
+    exchange adds. The stretch the deletion's rows leave out, or have fewer
+    copies lost over, stands as the gain.
+
+    Both tokens of the pair carry the one genotype, phase set and FILTER given
+    here.
+
+    Attributes:
+        pair (ExchangeDef): The pair of definitions matched.
+        loss (SvEvent): The loss row in the gene that receives.
+        deletion (SvEvent): The whole-gene deletion as read from its rows
+            (``pieces``, or the row itself).
+        stretch (tuple[int, int]): Where the stretch that stands as the gain
+            starts and ends.
+        exons (tuple[tuple[CodingExon, ...], tuple[CodingExon, ...]]): The
+            coding exons the loss holds and those the stretch holds.
+        copies (tuple[int, int]): The copies lost on the loss row and the
+            copies the stretch has over the rest of the deleted gene.
+        genotype (str): The smaller of the two numbers of copies, written
+            unphased as a genotype of as many alleles as the loss row's has.
+        phase_set (str): ``.``; no row carries the phase of the stretch.
+        filter_value (str): ``PASS`` when the loss row and every row of the
+            deletion pass; otherwise every other FILTER value they carry.
+    """
+
+    pair: ExchangeDef
+    loss: SvEvent
+    deletion: SvEvent
+    stretch: tuple[int, int]
+    exons: tuple[tuple[CodingExon, ...], tuple[CodingExon, ...]]
+    copies: tuple[int, int]
+    genotype: str
+    phase_set: str
+    filter_value: str
+
+    @property
+    def matched_by(self) -> str:
+        """Say how the loss and the stretch were matched, for the debug record.
+
+        Returns:
+            str: ``exons_lost_and_kept_beside_deletion(...)`` with the exons
+            the loss holds, ``<`` and the exons the stretch holds.
+        """
+        return (
+            f"exons_lost_and_kept_beside_deletion({describe_exons(self.exons[0])}"
+            f"<{describe_exons(self.exons[1])})"
+        )
+
+    @property
+    def source(self) -> str:
+        """The loss row, the stretch and the deletion's rows, for the debug record."""
+        rows = self.deletion.pieces or (self.deletion,)
+        return (
+            f"{describe_depth_row(self.loss)} "
+            f"{KEPT}={self.loss.chrom}:{self.stretch[0]}-{self.stretch[1]} "
+            f"deletion_rows={'+'.join(describe_depth_row(row) for row in rows)}"
+        )
+
+    @property
+    def variants(self) -> tuple[str, str]:
+        """The source of each token, in the form the variant table writes.
+
+        Returns:
+            tuple[str, str]: For the deletion the loss row, written
+            ``<chrom>:<POS>_loss_<END>``; for the insertion or duplication the
+            stretch, written ``<chrom>:<start>_kept_<end>``.
+        """
+        return (
+            f"{self.loss.chrom}:{self.loss.pos}_{LOSS}_{self.loss.end}",
+            f"{self.loss.chrom}:{self.stretch[0]}_{KEPT}_{self.stretch[1]}",
+        )
+
+
+@dataclass(slots=True, frozen=True)
+class BesideADeletion:
+    """What the depth rows of one file state at a deletion beside an exchange.
+
+    Attributes:
+        matches (tuple[MatchResult, ...]): The matches to be entered: those
+            given, with a deletion read through a loss in the facing gene
+            added, or put in place of the same rows read without it.
+        exchanges (tuple[LossBesideDeletionMatch, ...]): A loss in the facing
+            gene and a stretch of the deleted gene matched to a pair of
+            definitions, the loss being in no other such match.
+        set_aside (tuple[LossBesideDeletionMatch, ...]): Such matches not to
+            be entered, because the loss row is in more than one.
+    """
+
+    matches: tuple[MatchResult, ...]
+    exchanges: tuple[LossBesideDeletionMatch, ...]
+    set_aside: tuple[LossBesideDeletionMatch, ...]
+
+
+def deletions_beside_exchanges(
+    matcher: SvMatcher,
+    db_defs: Iterable[SvDef],
+    events: Iterable[SvEvent],
+    matches: Iterable[MatchResult],
+    pairs: "LossesAndGainsOfFile",
+) -> BesideADeletion:
+    """Read a whole-gene deletion and an exchange into the facing gene together.
+
+    A sample with a gene deleted on one chromosome and a stretch of that gene
+    given to the facing gene on the other shows, in depth, the two added
+    together: losses over the deleted gene except the stretch given, where
+    the exchange puts a copy back, and a loss over the stretch replaced in the
+    facing gene. No gain is written. For each pair of genes in
+    ``DELETED_BESIDE_EXCHANGE`` and each definition that holds every coding
+    exon of the gene deleted and has a recorded loss shape:
+
+    The deletion. Where no row is matched to the definition, the loss rows
+    that lie inside its recorded shapes are read as it when they follow one
+    another without overlap, the first begins at the start of a recorded shape
+    or the last ends at the end of one (each widened by ``FORM_MARGIN_BP``),
+    they leave at least one coding exon out, and for every coding exon they
+    leave out a loss in the facing gene holds the exon of the same number.
+    The exons named in ``DELETED_BESIDE_EXCHANGE`` need be held by neither.
+    The rows need not cover any part of the shape's length.
+
+    Its copies. A deletion read from several rows has the fewest copies lost
+    on any of them (``genotype_of_run``). A row whose coding exons are all
+    held, number for number, by a loss in the facing gene is first counted
+    with its own copies lost plus those lost there, and no more than the most
+    lost on any other row: over a stretch given away, the copies lost are the
+    copies deleted less the copies given. This holds for a run matched through
+    a recorded shape too. A genotype read with copies counted so is unphased.
+
+    Its FILTER. A deletion read through a loss in the facing gene carries
+    every FILTER value of its own rows and of that loss. Rows read without it
+    (a row or a run matched through a recorded shape, its copies unchanged by
+    the counting) are left as they are.
+
+    The exchange. Where the deletion is read from depth rows, a stretch its
+    rows leave out inside its recorded shapes, or have fewer copies lost over
+    than the deletion has, stands as a gain of the difference. A loss in the
+    facing gene and such a stretch are matched to a pair of definitions as a
+    loss and a gain are (``losses_and_gains_of_file``): the loss holds exactly
+    the coding exons the pair's deletion holds, the stretch at least those its
+    insertion or duplication holds. A loss already in a match of a loss and a
+    gain, or matched alone to a definition, is passed over.
+
+    Nothing is read where the definition already has a row, called by the
+    sample, that is not a loss from depth alone. A row matched to the
+    definition on which the sample calls no alternate allele is no reading of
+    it: it does not stop the deletion being read, and gives way to it.
+
+    Args:
+        matcher (SvMatcher): The matcher, for its forms and exons.
+        db_defs (Iterable[SvDef]): Definitions of the build in use.
+        events (Iterable[SvEvent]): The rows of one file.
+        matches (Iterable[MatchResult]): The matches to be entered, one for
+            each row or run (``select_best_per_vcf``).
+        pairs (LossesAndGainsOfFile): The losses and gains of the file
+            matched to pairs of definitions.
+
+    Returns:
+        BesideADeletion: The matches to be entered and the exchanges read.
+    """
+    held = list(matches)
+    definitions = list(db_defs)
+    rows = [row for row in events if not row.pieces]
+    losses = sorted(
+        (row for row in rows if depth_direction(row) == LOSS and copies_lost(row) >= 1),
+        key=lambda row: (row.chrom, row.pos, row.end, row.id, row.alt),
+    )
+    exons = matcher.exons
+    all_pairs = pair_defs(definitions, exons)
+    in_a_pair = [
+        match.loss for match in (*pairs.matches, *pairs.set_aside)
+    ]
+
+    def numbers(row_or_stretch: tuple[str, int, int], gene: str) -> frozenset[int]:
+        chrom, first, last = row_or_stretch
+        return frozenset(
+            exon.number for exon in exons.touched(chrom, first, last) if exon.gene == gene
+        )
+
+    def of_row(row: SvEvent) -> tuple[str, int, int]:
+        return (row.chrom, row.pos + 1, row.end)
+
+    def unphased(alleles: int, copies: int) -> str:
+        return "/".join(["0"] * (alleles - copies) + ["1"] * copies)
+
+    found: list[LossBesideDeletionMatch] = []
+    seen: set[tuple[str, str]] = set()
+    for deleted, receives, not_asked in DELETED_BESIDE_EXCHANGE:
+        for definition in sorted(definitions, key=lambda d: (d.chrom, d.pos, d.raw, d.id)):
+            key = (definition.chrom, definition.raw)
+            if definition.svtype != "DEL" or key in seen:
+                continue
+            whole = exons.of_gene(deleted)
+            if not whole or set(whole) - set(matcher._exons_of(definition)):
+                continue
+            shapes = [
+                form
+                for form in matcher.forms.get(key, ())
+                if form.row_kind == LOSS_FORM_KIND
+            ]
+            if not shapes:
+                continue
+            seen.add(key)
+            chrom = definition.chrom
+            span = (
+                min(form.start_low for form in shapes),
+                max(form.end_high for form in shapes),
+            )
+            facing = [
+                row
+                for row in losses
+                if row.chrom == chrom and numbers(of_row(row), receives)
+            ]
+
+            def lost_facing(wanted: frozenset[int]) -> tuple[int, tuple[SvEvent, ...]]:
+                """The copies lost in the facing gene over exons, and the rows."""
+                fewest, through = None, []
+                for number in sorted(wanted):
+                    holding = [
+                        row for row in facing if number in numbers(of_row(row), receives)
+                    ]
+                    if not holding:
+                        return 0, ()
+                    most = max(holding, key=copies_lost)
+                    fewest = (
+                        copies_lost(most)
+                        if fewest is None
+                        else min(fewest, copies_lost(most))
+                    )
+                    through.extend(row for row in holding if row not in through)
+                return (fewest or 0), tuple(through)
+
+            matched = [
+                (index, match)
+                for index, match in enumerate(held)
+                if match is not None and (match.db.chrom, match.db.raw) == key
+            ]
+            # A row on which the sample calls no alternate allele states
+            # nothing in it and is no reading of the definition.
+            current = [
+                (index, match) for index, match in matched if calls_an_alternate(match.vcf)
+            ]
+            uncalled = [
+                index for index, match in matched if not calls_an_alternate(match.vcf)
+            ]
+            if any(depth_direction(match.vcf) != LOSS for _, match in current):
+                continue
+            if len(current) > 1:
+                continue
+
+            if current:
+                index, match = current[0]
+                pieces = match.vcf.pieces or (match.vcf,)
+                form = match.form
+            else:
+                index, match = None, None
+                pieces = tuple(
+                    row
+                    for row in losses
+                    if row.chrom == chrom
+                    and row.pos >= span[0] - FORM_MARGIN_BP
+                    and row.end <= span[1] + FORM_MARGIN_BP
+                )
+                if not pieces or any(
+                    later.pos < earlier.end for earlier, later in zip(pieces, pieces[1:])
+                ):
+                    continue
+                anchored = [
+                    form
+                    for form in shapes
+                    if _inside_widened(pieces[0].pos, form.start_low, form.start_high)
+                    or _inside_widened(pieces[-1].end, form.end_low, form.end_high)
+                ]
+                if not anchored:
+                    continue
+                form = anchored[0]
+                left_out = (
+                    frozenset(exon.number for exon in whole)
+                    - frozenset().union(*(numbers(of_row(row), deleted) for row in pieces))
+                    - frozenset(not_asked)
+                )
+                if not left_out or not lost_facing(left_out)[0]:
+                    continue
+
+            # The copies of each row, counted with those lost in the facing gene.
+            own = [copies_lost(row) for row in pieces]
+            most = max(own)
+            counted, through_rows = [], []
+            for row, copies in zip(pieces, own):
+                held_here = numbers(of_row(row), deleted)
+                beside, through = lost_facing(held_here) if held_here else (0, ())
+                if copies < most and beside:
+                    counted.append(min(most, copies + beside))
+                    through_rows.append(through)
+                else:
+                    counted.append(copies)
+                    through_rows.append(())
+            read = genotype_of_run(pieces)
+            if read is None:
+                continue
+            copies_read = min(counted)
+            alleles = len(_genotype_alleles(pieces[0]))
+            through: list[SvEvent] = []
+            if match is None:
+                through.extend(lost_facing(left_out)[1])
+            if copies_read > min(own):
+                read = (unphased(alleles, copies_read), ".")
+                for row_copies, rows_through in zip(own, through_rows):
+                    if row_copies < copies_read:
+                        through.extend(r for r in rows_through if r not in through)
+            through = sorted(
+                {id(row): row for row in through}.values(),
+                key=lambda row: (row.pos, row.end, row.id, row.alt),
+            )
+
+            if match is None or copies_read > min(own):
+                first, last = pieces[0], pieces[-1]
+                claims = {claim_of(row.info) for row in pieces}
+                deletion = SvEvent(
+                    chrom=chrom,
+                    pos=first.pos,
+                    end=last.end,
+                    svtype=COPY_NUMBER_KIND,
+                    svlen=0,
+                    alt="<DEL>",
+                    id=";".join(row.id for row in pieces),
+                    qual=".",
+                    variant=f"{chrom}:{first.pos}_{LOSS}_{last.end}",
+                    info=(
+                        {CLAIM_KEY: claims.pop()}
+                        if len(claims) == 1 and "" not in claims
+                        else {}
+                    ),
+                    sample_fmt="GT:PS",
+                    sample_value=f"{read[0]}:{read[1]}",
+                    filter_value=filter_of_rows((*pieces, *through)),
+                    pieces=tuple(pieces),
+                )
+                beside_exons = tuple(
+                    exon
+                    for row in through
+                    for exon in exons.touched(*of_row(row))
+                    if exon.gene == receives
+                )
+                entered = MatchResult(
+                    db=match.db if match is not None else definition,
+                    vcf=deletion,
+                    distance=match.distance if match is not None else 0,
+                    pos_delta=match.pos_delta if match is not None else 0,
+                    len_delta=match.len_delta if match is not None else 0,
+                    variant=deletion.variant,
+                    form=form,
+                    beside=tuple(through),
+                    beside_exons=tuple(sorted(set(beside_exons))),
+                )
+                if index is None:
+                    held.append(entered)
+                    # It takes the place of a row the sample does not call.
+                    for other in uncalled:
+                        held[other] = None
+                else:
+                    held[index] = entered
+            else:
+                deletion = match.vcf
+
+            # The stretches that stand as a gain: left out, or fewer copies lost.
+            stretches: list[tuple[int, int, int]] = []
+            at = span[0]
+            for row, copies in zip(pieces, own):
+                if row.pos > at:
+                    stretches.append((at, row.pos, copies_read))
+                if copies < copies_read:
+                    stretches.append((row.pos, row.end, copies_read - copies))
+                at = max(at, row.end)
+            if at < span[1]:
+                stretches.append((at, span[1], copies_read))
+
+            taken = [
+                row
+                for other in held
+                if other is not None
+                for stated in (other.vcf, *other.agreeing)
+                for row in (stated.pieces or (stated,))
+            ]
+            for pair in all_pairs:
+                if pair.receives != receives or pair.gives != deleted:
+                    continue
+                if pair.replaced.chrom != chrom:
+                    continue
+                replaced = matcher._exons_of(pair.replaced)
+                given = matcher._exons_of(pair.given)
+                for loss in facing:
+                    if any(loss is row for row in (*in_a_pair, *taken)):
+                        continue
+                    if exons.touched(*of_row(loss)) != replaced:
+                        continue
+                    for start, end, kept in stretches:
+                        in_stretch = exons.touched(chrom, start + 1, end)
+                        if not set(given) <= set(in_stretch):
+                            continue
+                        copies = min(copies_lost(loss), kept)
+                        found.append(
+                            LossBesideDeletionMatch(
+                                pair=pair,
+                                loss=loss,
+                                deletion=deletion,
+                                stretch=(start, end),
+                                exons=(
+                                    replaced,
+                                    tuple(e for e in in_stretch if e.gene == deleted),
+                                ),
+                                copies=(copies_lost(loss), kept),
+                                genotype=unphased(len(_genotype_alleles(loss)), copies),
+                                phase_set=".",
+                                filter_value=filter_of_rows(
+                                    (loss, *(deletion.pieces or (deletion,)))
+                                ),
+                            )
+                        )
+
+    found.sort(
+        key=lambda m: (m.loss.chrom, m.loss.pos, m.loss.end, m.loss.id, m.stretch, m.pair.tokens)
+    )
+
+    def times_used(row: SvEvent) -> int:
+        return sum(1 for match in found if match.loss is row)
+
+    kept_matches = [match for match in found if times_used(match.loss) == 1]
+    return BesideADeletion(
+        matches=tuple(
+            sorted(
+                (match for match in held if match is not None),
+                key=lambda r: (r.vcf.chrom, r.vcf.pos, r.vcf.end, r.distance, r.db.id),
+            )
+        ),
+        exchanges=tuple(kept_matches),
+        set_aside=tuple(match for match in found if match not in kept_matches),
     )
 
 

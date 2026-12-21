@@ -63,8 +63,10 @@ from rbceq2.IO.vcf import (
 from rbceq2.core_logic.large_variants import (
     ExchangeMatch,
     LossAndGainMatch,
+    LossBesideDeletionMatch,
     SvReader,
     claim_of,
+    deletions_beside_exchanges,
     describe_depth_row,
     describe_exons,
     describe_join,
@@ -527,7 +529,7 @@ def format_called_phenotypes(
 
 
 def enter_exchange(
-    match: ExchangeMatch | LossAndGainMatch,
+    match: ExchangeMatch | LossAndGainMatch | LossBesideDeletionMatch,
     variants: dict[str, dict[str, str]],
     selected_sv_filters: dict[str, str],
     var_map: dict[str, str],
@@ -537,8 +539,10 @@ def enter_exchange(
     The exchange is one assembled from junctions or one read from a loss and
     a gain measured from depth. Both tokens get its one genotype, phase set
     and FILTER. Each gets as its source the two junction positions of its own
-    stretch (``ExchangeMatch.variants``) or its own row
-    (``LossAndGainMatch.variants``). Either both are entered or neither.
+    stretch (``ExchangeMatch.variants``), its own row
+    (``LossAndGainMatch.variants``), or the loss row and the stretch that
+    stands as the gain (``LossBesideDeletionMatch.variants``). Either both are
+    entered or neither.
 
     A token of the pair may already hold a single row that was matched to it.
     Where that row calls the same alleles and carries the same FILTER values
@@ -546,7 +550,8 @@ def enter_exchange(
     states two different things for one token and the sample is refused.
 
     Args:
-        match (ExchangeMatch | LossAndGainMatch): The matched exchange.
+        match (ExchangeMatch | LossAndGainMatch | LossBesideDeletionMatch):
+            The matched exchange.
         variants (dict[str, dict[str, str]]): The sample's variants by token,
             each with its sample fields. Changed in place.
         selected_sv_filters (dict[str, str]): FILTER of the selected
@@ -640,6 +645,13 @@ def find_hits(
     depth_pairs = losses_and_gains_of_file(
         pair_defs(db_defs, matcher.exons), events, matcher.exons
     )
+    # A whole-gene deletion beside an exchange into the facing gene: the
+    # deletion is read through the loss in the facing gene where its own rows
+    # leave the stretch given out, and the exchange from that loss.
+    beside_a_deletion = deletions_beside_exchanges(
+        matcher, db_defs, events, best, depth_pairs
+    )
+    best = list(beside_a_deletion.matches)
     # A loss row asked for by a run that fits a recorded shape and, alone, by
     # a definition matched only by its exons: the guess gives way to the run.
     given_up = guesses_given_up_for_runs(best, depth_pairs.matches)
@@ -705,6 +717,11 @@ def find_hits(
             rows_written = (
                 f" rows={describe_run(match.vcf)}" if match.vcf.pieces else ""
             )
+            # A deletion read through a loss in the facing gene names it.
+            if match.beside:
+                rows_written += " beside=" + "+".join(
+                    describe_depth_row(row) for row in match.beside
+                )
             logger.debug(
                 f"Selected SV evidence: sample={vcf.sample} database={db_token} "
                 f"source={match.variant} POS={match.vcf.pos} END={match.vcf.end} "
@@ -803,6 +820,53 @@ def find_hits(
         enter_exchange(depth_match, vcf.variants, selected_sv_filters, var_map)
         exchange_tokens.update(tokens)
         logger.debug(f"Selected SV evidence: {stated}")
+    # A loss in the facing gene beside a whole-gene deletion, matched to a
+    # pair with the stretch the deletion's rows leave out. Entered only where
+    # the deletion itself is.
+    deletions_entered = [match.vcf for match in best]
+    beside_exchanges = [
+        found
+        for found in beside_a_deletion.exchanges
+        if any(found.deletion is entered for entered in deletions_entered)
+    ]
+    for beside_match in beside_exchanges:
+        tokens = beside_match.pair.tokens
+        stated = (
+            f"sample={vcf.sample} database={'+'.join(tokens)} "
+            f"source=depth {beside_match.source} "
+            f"copies_lost={beside_match.copies[0]} "
+            f"copies_kept={beside_match.copies[1]} GT={beside_match.genotype} "
+            f"PS={beside_match.phase_set} FILTER={beside_match.filter_value} "
+            f"matched_by={beside_match.matched_by}"
+        )
+        entered = from_junctions.get(tokens)
+        if entered is not None:
+            if alleles_called(entered.genotype) != alleles_called(
+                beside_match.genotype
+            ):
+                raise BeyondLogicError(
+                    f"Junctions and a loss beside a deletion are both matched "
+                    f"to {'+'.join(tokens)} and state different genotypes: "
+                    f"junctions {entered.source} GT={entered.genotype}; "
+                    f"{beside_match.source} GT={beside_match.genotype}",
+                    raised_by="find_hits/junctions_and_loss_beside_deletion_for_one_pair",
+                )
+            logger.debug(
+                f"SV loss beside a deletion agrees with the exchange entered "
+                f"from junctions: {stated}"
+            )
+            continue
+        enter_exchange(beside_match, vcf.variants, selected_sv_filters, var_map)
+        exchange_tokens.update(tokens)
+        logger.debug(f"Selected SV evidence: {stated}")
+    for beside_match in beside_a_deletion.set_aside:
+        logger.debug(
+            f"SV loss beside a deletion not entered, the row is in more than "
+            f"one match: sample={vcf.sample} "
+            f"database={'+'.join(beside_match.pair.tokens)} "
+            f"source=depth {beside_match.source} "
+            f"matched_by={beside_match.matched_by}"
+        )
     for depth_match in depth_pairs.set_aside:
         logger.debug(
             f"SV loss and gain not entered, a row is in more than one match: "
@@ -837,6 +901,9 @@ def find_hits(
         for row in (depth_match.loss, depth_match.gain)
     )
     rows_named.extend(row for rows in depth_pairs.unmatched for row in rows)
+    rows_named.extend(
+        found.loss for found in (*beside_exchanges, *beside_a_deletion.set_aside)
+    )
     for row, held in rows_matched_to_nothing(matcher, db_defs, events, rows_named):
         claim = claim_of(row.info)
         logger.debug(

@@ -201,8 +201,18 @@ class TestThroughTheProgram(unittest.TestCase):
                     ],
                 )
 
-    def test_na12766_enters_nothing(self):
+    def test_na12766_is_read_through_its_loss_at_rhce_and_not_as_a_shape(self):
+        # Its RHD row fits no recorded shape. The deletion is read because the
+        # loss at RHCE holds the exons the row leaves out.
         genotypes, selected = self.run_rows(*NA12766)
+        self.assertEqual(
+            [line.split(" matched_by=")[1].split(" ")[0] for line in selected],
+            ["form(sv_forms.tsv:11)+lost_beside(RHCE:2-9)"],
+        )
+        self.assertEqual(genotypes["RHD"], "RHD*01N.01/RHD*10.00")
+
+    def test_made_up_na12766s_rhd_row_alone_enters_nothing(self):
+        genotypes, selected = self.run_rows(NA12766[0])
         self.assertEqual(selected, [])
         self.assertEqual(genotypes["RHD"], "RHD*10.00/RHD*10.00")
 
