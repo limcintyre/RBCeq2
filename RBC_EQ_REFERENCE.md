@@ -377,8 +377,15 @@ Things that look fine and are not. Verify against these before touching related 
   reports it. Measured at 0 across 3,188 matched keys — but the shape that produces it is
   several near-identical events at one position, which is common on a merged or re-called
   file. Assume it becomes reachable if matching changes.
-- **RH (RHD/RHCE) is long-read only** and explicitly unpolished. Short-read mismapping between
-  the paralogs is considered intractable. Do not extend RH support to short read.
+- **Short-read files remain unsupported for RH (RHD/RHCE)**, and RH is explicitly unpolished.
+  The structural rows of any file are matched under `--RH`: deletion and duplication rows,
+  breakend rows, and losses and gains stated from depth alone. So a short-read file reports
+  the RH events its structural rows state. Short-read mismapping between the paralogs still
+  makes the small-variant calls inside the two genes unreliable; do not present a short-read
+  RH result as supported. Measured on 21 December 2026 on the 967 samples with a per-sample
+  short-read file and a merged long-read file: the same number of copies of the whole-gene
+  RHD deletion in 919 (95.0%), an identical RHD genotype cell in 825 (85.3%), an identical
+  RHCE genotype cell in 354 (36.6%).
 - Fuzzy SV matching was tuned on ~7 unique real SVs and is acknowledged as probably overfit.
   Treat its thresholds as provisional, not as validated constants.
 - **In the alphanumeric phenotype file a `/` means two different things, and one of them

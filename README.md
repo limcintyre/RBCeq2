@@ -94,6 +94,13 @@ that explicitly encode RH gene copy number as GT ploidy. Ordinary short-read
 variant calls without either source of information are unsupported for RH
 inference because of the similarity between RHD and RHCE.
 
+The structural rows of any file are matched as described under
+Structural-variant selection: deletion and duplication rows, breakend rows, and
+the losses and gains a file states from depth alone. A short-read file run with
+`--RH` therefore reports the RHD and RHCE events its structural rows state. That
+does not make it a supported input for RH. The small variants called inside the
+two genes from short reads remain unreliable, and so does a result built on them.
+
 Compatibility depends on the caller's stated encoding convention. Synthetic
 examples establish the software's behavior; they do not establish compatibility
 with every caller.
@@ -136,6 +143,55 @@ tokens is written as a deletion: a variant inside the stretch keeps the copies i
 own row states, and no phase is inferred for the exchange from the variants inside
 it. With `--debug`, every exchange built and every junction left unpaired is
 recorded, matched or not.
+
+A row may say what it was called from (`SVCLAIM`): where sequence is joined, how
+depth changes, or both. A row that claims depth alone states a loss or a gain of
+copies and has no breakpoints; its edges are where the depth changes. Whatever type
+it is given, it is never compared with a definition's position. It is matched
+through a depth shape recorded for the definition (a `LOSS` or `GAIN` line of
+`resources/sv_forms.tsv`), where its start, its end and its length are each within
+300 bp of the line's ranges; or, for a definition with no recorded form, by the
+best guess above, a loss to a deletion and a gain to a duplication. A row that
+claims a junction, alone or with depth, is read as the deletion or duplication its
+ALT names and is matched like any other such row. A gain from depth alone that
+leaves an allele uncalled (`./1`) and states exactly one copy more than its
+genotype has alleles has that copy on one chromosome, and its uncalled allele is
+read as the reference.
+
+A loss written as several rows is read as one loss. Two or more loss rows from
+depth alone that follow one another, none overlapping the one before, are matched
+together to a recorded loss shape where the first start and the last end are each
+within 300 bp of the line's ranges and the rows cover at least 0.8 of its length. A
+gain row between two of them does not end the run. The run is read with the fewest
+copies lost on any of its rows and carries every FILTER value its rows carry. Rows
+that together fit no recorded shape are each read on their own. Where one row of a
+run is also matched alone, by the best guess above, and has fewer copies lost than
+the two readings ask of it, the run is entered and the guess is not.
+
+A stretch of one gene replaced by a stretch of another is also read from depth, as
+a loss in one gene with a gain in the other. A loss and a gain are matched to the
+pair of definitions that states the replacement when the loss holds exactly the
+coding exons the pair's deletion holds, and the gain holds at least the coding
+exons its insertion or duplication holds and none of another gene. No position or
+length is compared. The replacement is present as many times as the smaller of the
+copies lost and the extra copies gained. Its genotype is phased only where both
+rows are phased in one phase set and call their alternate alleles at the same
+places, and its FILTER is `PASS` only when both rows are. A row that is in two such
+matches enters neither, and half of a pair is never entered from one depth row.
+Where the junctions and the depth rows of one file name the same pair, it is
+entered once, from the junctions; the sample is refused if the two give different
+genotypes.
+
+Where a typed row and a depth row are matched to one definition and the sample
+calls an alternate allele on both, the typed row is the evidence, since it has the
+breakpoints. The depth row must give the same genotype, an allele it leaves
+uncalled agreeing with either call; the sample is refused where it does not.
+
+With `--debug`, every row entered is recorded with how it was matched
+(`matched_by`). What is read and enters nothing is recorded too: a loss and a gain
+that match no pair, a run of loss rows left out, and every other row on which the
+sample calls an alternate allele that holds a coding exon and is matched to no
+definition.
 
 ### FILTER and missing data
 

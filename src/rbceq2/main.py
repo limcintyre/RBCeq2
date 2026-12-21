@@ -199,7 +199,10 @@ def parse_args(args: list[str]) -> argparse.Namespace:
             "Generate RHD and RHCE results for long-read VCFs with structural "
             "variant information, or callers explicitly encoding RH gene copy number "
             "as GT ploidy. Ordinary short-read variant calls without either source "
-            "of information are unsupported for RH inference."
+            "of information are unsupported for RH inference. The structural rows "
+            "of any file are matched, losses and gains stated from depth alone "
+            "included; small-variant calls from short reads remain unsupported "
+            "for RH."
         ),
         default=False,
     )

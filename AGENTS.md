@@ -109,7 +109,11 @@ filters only when strictly needed for sound code or logic.
 Keep chromosome copies, locus copies, and token copies distinct. Preserve the
 meaning of `-`, `Novel_gene_deletion`, and `Undetermined`. Do not change the reference
 exemption in `pair_can_exist`; read its detailed rationale before related work.
-RH handling remains long-read only. QC metrics, novel variant reporting.
+Short-read files remain unsupported for RH. Structural rows of any file are matched
+under `--RH`, depth-alone losses and gains included; small-variant calls from short
+reads are not to be relied on there. Measured on 967 samples against long reads: same
+copies of the whole-gene RHD deletion 95.0%, identical RHD cell 85.3%, identical RHCE
+cell 36.6%. QC metrics, novel variant reporting.
 
 ## Read references only when relevant
 
