@@ -68,16 +68,19 @@ from rbceq2.core_logic.large_variants import (
     describe_depth_row,
     describe_exons,
     describe_join,
+    describe_row,
     describe_run,
     exchanges_of_file,
     filter_of_rows,
     genotype_of_gain,
+    guesses_given_up_for_runs,
     load_coding_exons,
     load_db_defs,
     load_forms,
     losses_and_gains_of_file,
     pair_defs,
     read_windows,
+    rows_matched_to_nothing,
     runs_short_of_copies,
     SvMatcher,
     select_best_per_vcf,
@@ -634,6 +637,19 @@ def find_hits(
     depth_pairs = losses_and_gains_of_file(
         pair_defs(db_defs, matcher.exons), events, matcher.exons
     )
+    # A loss row asked for by a run that fits a recorded shape and, alone, by
+    # a definition matched only by its exons: the guess gives way to the run.
+    given_up = guesses_given_up_for_runs(best, depth_pairs.matches)
+    for match in given_up:
+        logger.debug(
+            f"SV row matched by exons not entered, it is one of a run of loss "
+            f"rows that fits a recorded shape: sample={vcf.sample} "
+            f"database={match.vcf.chrom}:{match.db.raw} "
+            f"{describe_depth_row(match.vcf)} matched_by={match.matched_by}"
+        )
+    best = [
+        match for match in best if not any(match is guess for guess in given_up)
+    ]
     # A run of loss rows takes copies from each of its rows. Where its rows
     # have fewer copies lost than every reading asks of them, it is left out.
     short_of_copies = runs_short_of_copies(best, depth_pairs.matches)
@@ -802,6 +818,28 @@ def find_hits(
             f"{describe_depth_row(lost, held[0])} "
             f"{describe_depth_row(gained, held[1])} "
             f"FILTER={filter_of_rows((lost, gained))}"
+        )
+    # Every other row that holds a coding exon and is matched to nothing gets
+    # a line of its own, so that no called row over an exon goes unmentioned.
+    # The rows entered, and the rows named by the lines above, are left out.
+    rows_named = [
+        row
+        for match in (*best, *short_of_copies)
+        for stated in (match.vcf, *match.agreeing)
+        for row in (stated.pieces or (stated,))
+    ]
+    rows_named.extend(
+        row
+        for depth_match in (*depth_pairs.matches, *depth_pairs.set_aside)
+        for row in (depth_match.loss, depth_match.gain)
+    )
+    rows_named.extend(row for rows in depth_pairs.unmatched for row in rows)
+    for row, held in rows_matched_to_nothing(matcher, db_defs, events, rows_named):
+        claim = claim_of(row.info)
+        logger.debug(
+            f"SV row matched to no definition: sample={vcf.sample} "
+            f"{describe_row(row, held)} SVLEN={row.svlen} "
+            f"FILTER={row.filter_value}" + (f" claim={claim}" if claim else "")
         )
     no_data_loci = dp.explicit_no_data_loci(vcf)
     strict_reference_fallback = partial(

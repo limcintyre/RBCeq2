@@ -3948,7 +3948,8 @@ def runs_short_of_copies(
 
     Where the readings of a row ask for more copies than it has lost, every
     run that holds the row is given here, to be left out; the other readings
-    stand.
+    stand. One reading gives way to a run first: a match of the row alone by
+    its exons (``guesses_given_up_for_runs``).
 
     Args:
         matches (Iterable[MatchResult]): The matches to be entered, one for
@@ -3991,6 +3992,66 @@ def runs_short_of_copies(
         for match in held
         if any(asked[key(row)] > has[key(row)] for row in match.vcf.pieces)
     ]
+
+
+def guesses_given_up_for_runs(
+    matches: Iterable[MatchResult], pairs: Iterable["LossAndGainMatch"]
+) -> list[MatchResult]:
+    """Give the matches by exons to leave out so that a run of loss rows is entered.
+
+    A loss row can be asked for twice: as one of a run matched through a
+    recorded shape, and alone, matched by its exons to a definition never
+    observed. Where the row has fewer copies lost than the two ask for, the
+    run is the better evidence: it fits a shape recorded from carriers and
+    accounts for every row of it, and the match by exons is a best guess that
+    accounts for one. The guess is left out and the run is entered.
+
+    A guess is given up only where a run that holds its row is entered once
+    the guess is left out. Where the run stays short of copies for another
+    reason, the guess stands and the run is left out (``runs_short_of_copies``).
+    A row that has lost more copies than the run is read with keeps the rest
+    for the guess, and nothing is given up.
+
+    Args:
+        matches (Iterable[MatchResult]): The matches to be entered, one for
+            each row or run (``select_best_per_vcf``).
+        pairs (Iterable[LossAndGainMatch]): The losses and gains matched to
+            pairs of definitions (``losses_and_gains_of_file``).
+
+    Returns:
+        list[MatchResult]: The matches by exons to leave out, in the order
+        given.
+    """
+    held = list(matches)
+    pairs = list(pairs)
+    short = runs_short_of_copies(held, pairs)
+    if not short:
+        return []
+
+    def key(row: SvEvent) -> tuple:
+        return (row.chrom, row.pos, row.end, row.alt, row.id)
+
+    def rows_of(runs: list[MatchResult]) -> set[tuple]:
+        return {key(piece) for run in runs for piece in run.vcf.pieces}
+
+    in_a_short_run = rows_of(short)
+    guesses = [
+        match
+        for match in held
+        if match.exons
+        and match.form is None
+        and not match.vcf.pieces
+        and depth_direction(match.vcf) == LOSS
+        and key(match.vcf) in in_a_short_run
+    ]
+    if not guesses:
+        return []
+    without = [m for m in held if not any(m is guess for guess in guesses)]
+    still_short = runs_short_of_copies(without, pairs)
+    now_entered = rows_of(
+        [run for run in short if not any(run is other for other in still_short)]
+    )
+    return [match for match in guesses if key(match.vcf) in now_entered]
 
 
 def pair_defs(db_defs: Iterable[SvDef], exons: CodingExons) -> list[ExchangeDef]:
@@ -4339,6 +4400,111 @@ def losses_and_gains_of_file(
         matches=tuple(kept),
         set_aside=tuple(match for match in found if match not in kept),
         unmatched=tuple(unmatched),
+    )
+
+
+def describe_row(event: "SvEvent", held: Iterable[CodingExon] = ()) -> str:
+    """Write a row that has a stretch for the debug record.
+
+    A row that states a loss or a gain from depth alone is named by that; any
+    other row by its type. The copy number is written where the row has one.
+
+    Args:
+        event (SvEvent): The row.
+        held (Iterable[CodingExon]): The coding exons the row holds, to be
+            written with it; none are written where none are given.
+
+    Example:
+        >>> def row(svtype, info, fmt, value):
+        ...     return SvEvent(
+        ...         chrom="1", pos=25271767, end=25331683, svtype=svtype,
+        ...         svlen=-59916, alt="<DEL>", id="r", qual="50", variant="v",
+        ...         info=info, sample_fmt=fmt, sample_value=value,
+        ...     )
+        >>> exon = CodingExon("1", 25272548, 25272695, "RHD", 1)
+        >>> describe_row(row("DEL", {"SVCLAIM": "DJ"}, "GT:CN", "0/1:1"), [exon])
+        'DEL=1:25271767-25331683(RHD:1,GT=0/1,CN=1)'
+        >>> describe_row(row("CNV", {"SVCLAIM": "D"}, "GT:CN", "0/1:1"))
+        'loss=1:25271767-25331683(GT=0/1,CN=1)'
+        >>> describe_row(row("DEL", {}, "GT", "1/1"), [exon])
+        'DEL=1:25271767-25331683(RHD:1,GT=1/1)'
+    """
+    values = _sample_values(event)
+    stated = [describe_exons(held), f"GT={values.get('GT', '.')}"]
+    if "CN" in values:
+        stated.append(f"CN={values['CN']}")
+    return (
+        f"{depth_direction(event) or event.svtype}={event.chrom}:{event.pos}-"
+        f"{event.end}({','.join(part for part in stated if part)})"
+    )
+
+
+def rows_matched_to_nothing(
+    matcher: "SvMatcher",
+    db_defs: Iterable[SvDef],
+    events: Iterable["SvEvent"],
+    named: Iterable["SvEvent"],
+) -> list[tuple["SvEvent", tuple[CodingExon, ...]]]:
+    """Give the rows of a file that hold a coding exon and are matched to nothing.
+
+    These are the rows the debug record would otherwise not mention. A row is
+    given when all of these hold:
+
+      - it is not a breakend: junctions are assembled and named on their own;
+      - the sample calls an alternate allele on it (``calls_an_alternate``);
+      - it holds at least one coding exon of the table: one base or more of
+        the exon lies between the base after its position and its end;
+      - it is none of the rows given as named: those entered, and those the
+        debug record already names another way;
+      - it is matched to no definition (``SvMatcher.fit``). A row that is
+        matched to one, and was passed over for a closer row, is not given.
+
+    Args:
+        matcher (SvMatcher): The matcher of the file, with its forms and exons.
+        db_defs (Iterable[SvDef]): The definitions of the database.
+        events (Iterable[SvEvent]): The rows of the file, as the reader gives
+            them.
+        named (Iterable[SvEvent]): Rows of ``events`` already entered or
+            named; compared as the same objects, not by value.
+
+    Returns:
+        list[tuple[SvEvent, tuple[CodingExon, ...]]]: Each row with the exons
+        it holds, in order of chromosome, position, end, type and id.
+    """
+    db_defs = list(db_defs)
+    already = {id(row) for row in named}
+    tokens_in_a_pair = {
+        (definition.chrom, definition.raw)
+        for pair in pair_defs(db_defs, matcher.exons)
+        for definition in (pair.replaced, pair.given)
+    }
+    found = []
+    for row in events:
+        if row.svtype == "BND" or id(row) in already:
+            continue
+        if not calls_an_alternate(row):
+            continue
+        held = matcher.exons.touched(
+            row.chrom, row.pos + 1, max(row.end, row.pos + 1)
+        )
+        if not held:
+            continue
+        if any(
+            matcher.fit(
+                definition, row,
+                in_a_pair=(definition.chrom, definition.raw) in tokens_in_a_pair,
+            )
+            is not None
+            for definition in db_defs
+            if definition.chrom == row.chrom
+        ):
+            continue
+        found.append((row, held))
+    return sorted(
+        found,
+        key=lambda item: (
+            item[0].chrom, item[0].pos, item[0].end, item[0].svtype, item[0].id
+        ),
     )
 
 
