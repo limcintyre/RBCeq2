@@ -203,13 +203,28 @@ class TestNamedRowsThroughTheMatcher(unittest.TestCase):
     # The same three rows read as depth alone (made up: each of them claims a
     # junction too). The ABO deletion is written as a size and has no line in
     # the forms file, so a loss that holds its coding exons is matched to it
-    # by them. The GE deletion is written as sequence, and the duplication
-    # has a line recorded from typed rows: neither is matched by exons.
+    # by them. So is the GE deletion, which is written as sequence: a depth
+    # row cannot state bases. Four definitions hold GYPC exon 2 at nearly one
+    # size, and the row's 3,631 bp are nearest GE*01.-02.03, not the
+    # GE*01.-02.01 its own breakpoints name. The duplication has a line
+    # recorded from typed rows and is not matched by exons.
     AS_DEPTH_ALONE = {
         "LOSS.1": [("133252413_del_6kb", "LOSS.1", "best_guess_exons(ABO:5-7)")],
-        "LOSS.2": [],
+        "LOSS.2": [("GE*01.-02.03", "LOSS.2", "best_guess_exons(GYPC:2)")],
         "GAIN.1": [],
     }
+
+    def read_as(self, row):
+        """As ``given_to``, a token that spells out its bases named by its allele."""
+        return [
+            (
+                token if len(token) < 40
+                else min(d.id for d in self.defs if d.raw == token),
+                row_id,
+                matched_by,
+            )
+            for token, row_id, matched_by in self.given_to(row)
+        ]
 
     def test_the_same_rows_with_the_claim_taken_away(self):
         """Typed as a copy-number row and claiming nothing: depth alone."""
@@ -217,14 +232,14 @@ class TestNamedRowsThroughTheMatcher(unittest.TestCase):
             with self.subTest(row=row[2]):
                 unclaimed = with_info(row, row[7].replace(";SVCLAIM=DJ", ""))
                 self.assertEqual(
-                    self.given_to(unclaimed), self.AS_DEPTH_ALONE[row[2]]
+                    self.read_as(unclaimed), self.AS_DEPTH_ALONE[row[2]]
                 )
 
     def test_the_same_rows_claiming_depth_alone(self):
         for row in (HG01566_ABO, HG01257_GE, HG00622_GYP):
             with self.subTest(row=row[2]):
                 depth = with_info(row, row[7].replace("SVCLAIM=DJ", "SVCLAIM=D"))
-                self.assertEqual(self.given_to(depth), self.AS_DEPTH_ALONE[row[2]])
+                self.assertEqual(self.read_as(depth), self.AS_DEPTH_ALONE[row[2]])
 
 
 if __name__ == "__main__":

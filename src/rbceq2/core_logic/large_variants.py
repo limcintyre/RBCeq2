@@ -1092,6 +1092,10 @@ class MatchResult:
             (``deletions_beside_exchanges``). Empty otherwise.
         beside_exons (tuple[CodingExon, ...]): The coding exons those rows
             hold in the facing gene.
+        alike (tuple[str, ...]): The alleles of the other definitions the row
+            was matched to by its exons, where it was matched by them to
+            several and kept for this one (``select_best_per_vcf``). The debug
+            record names them. Empty otherwise.
     """
 
     db: SvDef
@@ -1105,6 +1109,7 @@ class MatchResult:
     agreeing: tuple[SvEvent, ...] = ()
     beside: tuple[SvEvent, ...] = ()
     beside_exons: tuple[CodingExon, ...] = ()
+    alike: tuple[str, ...] = ()
 
     @property
     def matched_by(self) -> str:
@@ -1261,11 +1266,14 @@ class SvMatcher:
         row is compared by the exons it holds and not by where it starts. All
         of these must hold:
 
-          - the definition is written as a size, as a deletion or a
-            duplication (``written_as_a_size``). A definition written as an
-            insertion is not matched this way: its token gives a stretch
-            without saying whether that is where sequence arrives or where it
-            is copied from;
+          - the definition is a deletion or a duplication written as a size
+            (``written_as_a_size``). A definition written as an insertion is
+            not matched this way: its token gives a stretch without saying
+            whether that is where sequence arrives or where it is copied
+            from. A definition that spells out its bases is matched this way
+            by a row that states a loss or a gain from depth alone, which
+            cannot state bases, and only where the definition is
+            ``EXACT_BELOW_BP`` or longer;
           - the forms file has no line for it, so it has not been observed;
           - the row's length is within 0.2 x the definition's size (limit
             inclusive, in whole numbers);
@@ -1287,7 +1295,11 @@ class SvMatcher:
             tuple[CodingExon, ...]: The exons both hold, or empty if the row
             is not matched this way.
         """
-        if db.svtype not in ("DEL", "DUP") or not written_as_a_size(db.raw):
+        if db.svtype not in ("DEL", "DUP"):
+            return ()
+        if not written_as_a_size(db.raw) and not (
+            depth_direction(ev) and db.length >= EXACT_BELOW_BP
+        ):
             return ()
         if self.forms.get((db.chrom, db.raw)):
             return ()
@@ -5150,6 +5162,17 @@ def select_best_per_vcf(matches: Iterable[MatchResult]) -> list[MatchResult]:
     Definitions at the same distance are taken in order of allele name, then
     token, so the choice never depends on input order.
 
+    Several definitions can hold the same coding exons at sizes one row fits
+    alike. A row matched to them by its exons is kept for the nearest in
+    length like any other, where a depth row's length says little about
+    which of them it is; the match kept names the alleles of the others
+    (``alike``).
+
+    A depth row that agrees with a typed row (``agreeing``) in a match that
+    is kept is that typed row's event, and the typed row has the breakpoints.
+    It is not also kept, by its exons, for another definition: one event
+    would be entered twice.
+
     Args:
         matches (Iterable[MatchResult]): Matches as ``SvMatcher.match``
             returns them.
@@ -5157,15 +5180,39 @@ def select_best_per_vcf(matches: Iterable[MatchResult]) -> list[MatchResult]:
     Returns:
         list[MatchResult]: One match per row, ordered by the row's position.
     """
+    def key_of(row: SvEvent) -> tuple[str, int, int, str]:
+        return (row.chrom, row.pos, row.end, row.svtype)
+
+    def closest(group: list[MatchResult]) -> MatchResult:
+        return min(group, key=lambda r: (r.distance, r.db.id, r.db.raw))
+
     by_vcf: dict[tuple[str, int, int, str], list[MatchResult]] = defaultdict(list)
     for m in matches:
-        key = (m.vcf.chrom, m.vcf.pos, m.vcf.end, m.vcf.svtype)
-        by_vcf[key].append(m)
+        by_vcf[key_of(m.vcf)].append(m)
+    # Only typed rows have agreeing depth rows, and no typed row is one, so
+    # taking these out changes no match they come from.
+    agrees_with_a_typed_row = {
+        key_of(row) for group in by_vcf.values() for row in closest(group).agreeing
+    }
 
-    filtered = [
-        min(group, key=lambda r: (r.distance, r.db.id, r.db.raw))
-        for group in by_vcf.values()
-    ]
+    filtered = []
+    for key, group in by_vcf.items():
+        if key in agrees_with_a_typed_row:
+            group = [m for m in group if not m.exons]
+            if not group:
+                continue
+        kept = closest(group)
+        if kept.exons:
+            others = sorted(
+                {
+                    other.db.id
+                    for other in group
+                    if other.exons and other.db.raw != kept.db.raw
+                }
+            )
+            if others:
+                kept = replace(kept, alike=tuple(others))
+        filtered.append(kept)
     filtered.sort(
         key=lambda r: (r.vcf.chrom, r.vcf.pos, r.vcf.end, r.distance, r.db.id)
     )

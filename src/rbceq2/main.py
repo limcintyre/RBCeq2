@@ -722,12 +722,16 @@ def find_hits(
                 rows_written += " beside=" + "+".join(
                     describe_depth_row(row) for row in match.beside
                 )
+            # A row its exons fit to several definitions names the others.
+            also_fits = (
+                f" also_fits={','.join(match.alike)}" if match.alike else ""
+            )
             logger.debug(
                 f"Selected SV evidence: sample={vcf.sample} database={db_token} "
                 f"source={match.variant} POS={match.vcf.pos} END={match.vcf.end} "
                 f"SVLEN={match.vcf.svlen} GT={metrics.get('GT', '.')} "
                 f"PS={metrics['PS']} FILTER={match.vcf.filter_value} "
-                f"matched_by={match.matched_by}"
+                f"matched_by={match.matched_by}{also_fits}"
                 f"{claim_written}{gain_read}{rows_written}"
             )
             # A depth row matched to the same definition is not entered: the

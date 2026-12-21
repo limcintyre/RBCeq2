@@ -124,6 +124,13 @@ or duplication row that holds exactly the coding exons the definition holds
 record marks such a match `best_guess_exons`. A definition with a recorded form is
 matched from its position and its forms alone.
 
+A row that states a loss or a gain from depth alone cannot state bases, so it is
+matched in the same way to a deletion of 30 bp or more that the database spells out
+base for base and that has no recorded form. Some of those definitions hold the same
+coding exons at nearly the same size. The row is then kept for the nearest in length,
+and the debug record names the others after `also_fits=`: the row supports that group
+of alleles and not one of them over the rest.
+
 An exchange between RHD and RHCE, where a stretch of one gene is replaced by the
 facing stretch of the other, is written by a file as breakend rows and not as a row
 of its own. The junctions those rows state between the two genes are assembled into
