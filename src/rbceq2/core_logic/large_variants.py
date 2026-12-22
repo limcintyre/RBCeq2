@@ -1097,9 +1097,17 @@ class MatchResult:
             several and kept for this one (``select_best_per_vcf``). The debug
             record names them. Empty otherwise.
         written (SvEvent | None): The row as the file writes it, where a pair
-            of definitions took some of the copies it has lost and ``vcf``
-            holds the copies left (``rows_alone_beside_pairs``). None
-            otherwise.
+            of definitions or a run of loss rows took some of the copies it
+            has lost and ``vcf`` holds the copies left
+            (``rows_alone_beside_pairs``, ``rows_alone_inside_runs``). For a
+            run, the run as its rows give it, where ``vcf`` also holds copies
+            added from rows of it that fit a shape of the same definition
+            alone (``alone``). None otherwise.
+        to_runs (int): How many of the copies ``written`` has lost went to
+            runs of loss rows (``rows_alone_inside_runs``). 0 otherwise.
+        alone (tuple[MatchResult, ...]): For a run, the matches of its rows
+            that fit a recorded shape of the same definition alone. The run
+            is entered for them (``SvMatcher.match``). Empty otherwise.
     """
 
     db: SvDef
@@ -1115,6 +1123,8 @@ class MatchResult:
     beside_exons: tuple[CodingExon, ...] = ()
     alike: tuple[str, ...] = ()
     written: SvEvent | None = None
+    to_runs: int = 0
+    alone: tuple["MatchResult", ...] = ()
 
     @property
     def matched_by(self) -> str:
@@ -1426,6 +1436,15 @@ class SvMatcher:
         rows, each as the one loss it states. A match on a run has that loss
         as its row, and the loss names the rows it is made of (``pieces``).
 
+        A row of a run can fit a recorded shape of the run's definition alone.
+        The neighbouring loss rows say the loss goes on past that row, so the
+        run is taken and the row alone is not compared with it. What the row
+        has lost beyond the copies the run is read with is the same
+        definition on another copy, and is added to the run's
+        (``_run_before_rows_alone``). This is done only where one run stands
+        as the closest once such rows are set aside and holds every one of
+        them, and the definition has no typed row.
+
         Where rows at the same distance state different evidence, a row
         written exactly as the definition's token (same position, REF and ALT)
         is taken: it is the definition's own row, already in the variant table
@@ -1497,18 +1516,47 @@ class SvMatcher:
             and (r.db.id, r.db.raw, r.db.chrom) in called
         }
         beside_typed: dict[tuple[str, str, str], list[MatchResult]] = {}
+        # A loss row that fits a shape alone and is a row of a run matched to
+        # the same definition is set aside: the run is compared without it.
+        in_runs: dict[tuple[str, str, str], set[tuple]] = {}
+        for r in results:
+            if r.vcf.pieces:
+                in_runs.setdefault((r.db.id, r.db.raw, r.db.chrom), set()).update(
+                    _row_key(piece) for piece in r.vcf.pieces
+                )
+        alone: dict[tuple[str, str, str], list[MatchResult]] = {}
+        without_alone: dict[tuple[str, str, str], list[MatchResult]] = {}
+
+        def keep_closest(table: dict, key: tuple, r: MatchResult) -> None:
+            if key not in table or r.distance < table[key][0].distance:
+                table[key] = [r]
+            elif r.distance == table[key][0].distance:
+                table[key].append(r)
+
         for r in results:
             key = (r.db.id, r.db.raw, r.db.chrom)
             if depth_direction(r.vcf) and key in with_typed_row:
                 beside_typed.setdefault(key, []).append(r)
                 continue
-            if key not in best or r.distance < best[key][0].distance:
-                best[key] = [r]
-            elif r.distance == best[key][0].distance:
-                best[key].append(r)
+            keep_closest(best, key, r)
+            if (
+                r.form is not None
+                and not r.vcf.pieces
+                and depth_direction(r.vcf) == LOSS
+                and _row_key(r.vcf) in in_runs.get(key, ())
+            ):
+                alone.setdefault(key, []).append(r)
+            else:
+                keep_closest(without_alone, key, r)
 
         selected = []
         for key, tied in sorted(best.items()):
+            run_first = self._run_before_rows_alone(
+                without_alone.get(key, ()), alone.get(key, ())
+            )
+            if run_first is not None:
+                selected.append(run_first)
+                continue
             if key not in called:
                 # No row is evidence of the event in this sample, so equally
                 # close rows are not rival evidence: the first by position.
@@ -1545,6 +1593,55 @@ class SvMatcher:
             )
 
         return sorted(selected, key=lambda r: (r.db.chrom, r.db.pos, r.distance))
+
+    def _run_before_rows_alone(
+        self, closest: Iterable[MatchResult], alone: Iterable[MatchResult]
+    ) -> MatchResult | None:
+        """Take a run over its rows that fit a shape of its definition alone.
+
+        The run is read with the fewest copies lost on any of its rows. A row
+        of it that fits a shape of the same definition alone, and has lost
+        more copies than that, has the definition on another copy too: the
+        run is then entered with those copies added, unphased, and keeps the
+        run as its rows give it (``written``). Several such rows that have
+        copies left state the other copy once, so the most left on any of
+        them is added, not their sum.
+
+        Args:
+            closest (Iterable[MatchResult]): The closest matches to one
+                definition once the rows in ``alone`` are set aside.
+            alone (Iterable[MatchResult]): The matches to that definition of
+                loss rows that fit a recorded shape alone and are rows of a
+                run matched to it.
+
+        Returns:
+            MatchResult | None: The run's match, naming the rows in ``alone``.
+            None where there is no such row, where the closest matches state
+            different evidence or are not a run, or where the run does not
+            hold every such row: the definition is then chosen as any other.
+        """
+        closest = list(closest)
+        alone = sorted(
+            alone, key=lambda m: (m.vcf.pos, m.vcf.end, m.vcf.alt, m.vcf.id)
+        )
+        if not alone or not closest:
+            return None
+        if len({self._evidence_key(match.vcf) for match in closest}) > 1:
+            return None
+        run = closest[0]
+        rows = {_row_key(piece) for piece in run.vcf.pieces}
+        if any(_row_key(match.vcf) not in rows for match in alone):
+            return None
+        taken = copies_lost(run.vcf)
+        left = max(copies_lost(match.vcf) - taken for match in alone)
+        if left < 1:
+            return replace(run, alone=tuple(alone))
+        return replace(
+            run,
+            vcf=_with_copies(run.vcf, taken + left),
+            written=run.vcf,
+            alone=tuple(alone),
+        )
 
     def runs(self, events: Iterable[SvEvent]) -> list[SvEvent]:
         """Give the runs of loss rows that have the edges of a recorded shape.
@@ -3746,6 +3843,38 @@ def _genotype_alleles(event: "SvEvent") -> list[str]:
     return re.split(r"[/|]", _sample_values(event).get("GT", ".").strip())
 
 
+def _row_key(row: "SvEvent") -> tuple:
+    """What tells one row of a file from another."""
+    return (row.chrom, row.pos, row.end, row.alt, row.id)
+
+
+def _with_copies(event: "SvEvent", copies: int) -> "SvEvent":
+    """Give a loss row or run read with a number of copies lost, unphased.
+
+    The genotype keeps as many alleles as it is written with; the phase set,
+    where the row writes one, is set to ``.``. Every other field stays as
+    written.
+
+    Example:
+        >>> row = SvEvent(
+        ...     chrom="1", pos=25271073, end=25323028, svtype="CNV", svlen=0,
+        ...     alt="<DEL>", id="r", qual="50", variant="v", info={},
+        ...     sample_fmt="GT:CN:PS", sample_value="1|1:0:77",
+        ... )
+        >>> _with_copies(row, 1).sample_value
+        '0/1:0:.'
+    """
+    values = _sample_values(event)
+    alleles = len(_genotype_alleles(event))
+    values["GT"] = "/".join(["0"] * (alleles - copies) + ["1"] * copies)
+    if "PS" in values:
+        values["PS"] = "."
+    return replace(
+        event,
+        sample_value=":".join(values[name] for name in event.sample_fmt.split(":")),
+    )
+
+
 def copies_lost(event: "SvEvent") -> int:
     """Give how many copies a loss row says are lost.
 
@@ -3990,11 +4119,12 @@ def runs_short_of_copies(
     """Give the matched runs whose rows have fewer copies lost than is asked.
 
     Every reading of a loss row takes copies from it. A row matched alone
-    takes all it has lost, or what a pair of definitions has left it
-    (``rows_alone_beside_pairs``). A run takes, from each of its rows, the
-    copies the run is read with, so a row that has lost more keeps the rest
-    for one other reading. A loss and a gain matched to a pair of definitions take
-    the copies of their genotype from the loss row. A depth row or run that
+    takes all it has lost, or what a pair of definitions or a run has left
+    it (``rows_alone_beside_pairs``, ``rows_alone_inside_runs``). A run takes,
+    from each of its rows, the copies the run is read with, so a row that has
+    lost more keeps the rest for one other reading. A loss and a gain matched
+    to a pair of definitions take the copies of their genotype from the loss
+    row. A depth row or run that
     agrees with a typed row counts as a reading too. A row with fewer copies
     lost than its run is read with gives what it has: the rest was counted
     from a loss in the facing gene (``deletions_beside_exchanges``).
@@ -4028,10 +4158,14 @@ def runs_short_of_copies(
 
     def take(row: SvEvent, copies: int) -> None:
         asked[key(row)] += copies
-        has[key(row)] = copies_lost(row)
+        has[key(row)] = max(has.get(key(row), 0), copies_lost(row))
 
     held = list(matches)
     for match in held:
+        # A row entered with the copies another reading left it has lost what
+        # the file writes, not what it is entered with.
+        if match.written is not None and not match.vcf.pieces:
+            has[key(match.written)] = copies_lost(match.written)
         for event in (match.vcf, *match.agreeing):
             if depth_direction(event) != LOSS:
                 continue
@@ -4178,18 +4312,109 @@ def rows_alone_beside_pairs(
         if left < 1:
             found.append(RowBesideAPair(match=match, pair=pair, left=None))
             continue
-        values = _sample_values(row)
-        alleles = len(_genotype_alleles(row))
-        values["GT"] = "/".join(["0"] * (alleles - left) + ["1"] * left)
-        if "PS" in values:
-            values["PS"] = "."
-        read = replace(
-            row,
-            sample_value=":".join(values[name] for name in row.sample_fmt.split(":")),
-        )
         found.append(
             RowBesideAPair(
-                match=match, pair=pair, left=replace(match, vcf=read, written=row)
+                match=match,
+                pair=pair,
+                left=replace(match, vcf=_with_copies(row, left), written=row),
+            )
+        )
+    return found
+
+
+@dataclass(frozen=True)
+class RowInsideRuns:
+    """A loss row matched alone whose lost copies runs that hold it take first.
+
+    Attributes:
+        match (MatchResult): The row matched alone, as it was to be entered.
+        runs (tuple[MatchResult, ...]): The matched runs of loss rows that
+            hold the row, each matched to another definition.
+        left (MatchResult | None): The match to enter in its place: the row
+            with the copies the runs leave it. None where they take every
+            copy the row has lost, and the row alone enters nothing.
+    """
+
+    match: MatchResult
+    runs: tuple[MatchResult, ...]
+    left: MatchResult | None
+
+
+def rows_alone_inside_runs(
+    matches: Iterable[MatchResult], left_out: Iterable[MatchResult] = ()
+) -> list[RowInsideRuns]:
+    """Give the loss rows matched alone that are also rows of a matched run.
+
+    A loss row can be asked for twice: alone, where it fits a recorded shape
+    of one definition, and as one of a run of loss rows that fits a recorded
+    shape of another. The neighbouring rows tell the two apart. A deletion
+    that ends at the row's edges writes no loss beside it; loss rows that go
+    on to the edges of a longer shape state the longer loss. So the run takes
+    its copies from the row first, as many as the run is read with.
+
+    The copies the row has lost beyond those are read as the row alone: both
+    copies lost on a row inside a run lost on one copy is the run's
+    definition on one chromosome and the row's on the other. The genotype is
+    then written with the copies left and unphased, since no row says which
+    chromosome each of the two is on. Where the runs take every copy, the row
+    alone enters nothing.
+
+    Only a row matched alone through a recorded shape is read so. A row
+    matched alone by its exons gives way to a run under
+    ``guesses_given_up_for_runs``. A run and a row of it matched to the same
+    definition are one match already (``SvMatcher.match``).
+
+    Args:
+        matches (Iterable[MatchResult]): The matches to be entered, one for
+            each row or run (``select_best_per_vcf``).
+        left_out (Iterable[MatchResult]): Matches on runs that are not
+            entered (``runs_short_of_copies``). They take nothing.
+
+    Returns:
+        list[RowInsideRuns]: One for each such row, in the order its match
+        was given.
+    """
+    held = list(matches)
+    left_out = list(left_out)
+    runs = [
+        match
+        for match in held
+        if match.vcf.pieces
+        and depth_direction(match.vcf) == LOSS
+        and not any(match is out for out in left_out)
+    ]
+    found: list[RowInsideRuns] = []
+    for match in held:
+        row = match.vcf
+        if (
+            row.pieces
+            or match.form is None
+            or match.beside
+            or depth_direction(row) != LOSS
+        ):
+            continue
+        holding = [
+            run
+            for run in runs
+            if any(_row_key(piece) == _row_key(row) for piece in run.vcf.pieces)
+        ]
+        taken = sum(min(copies_lost(run.vcf), copies_lost(row)) for run in holding)
+        if not taken:
+            continue
+        left = copies_lost(row) - taken
+        if left < 1:
+            found.append(RowInsideRuns(match=match, runs=tuple(holding), left=None))
+            continue
+        found.append(
+            RowInsideRuns(
+                match=match,
+                runs=tuple(holding),
+                left=replace(
+                    match,
+                    vcf=_with_copies(row, left),
+                    written=match.written or row,
+                    to_runs=match.to_runs + taken,
+                ),
             )
         )
     return found
