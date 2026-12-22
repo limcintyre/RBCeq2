@@ -82,10 +82,12 @@ from rbceq2.core_logic.large_variants import (
     load_forms,
     losses_and_gains_of_file,
     pair_defs,
+    pairs_beside_runs,
     read_windows,
     rows_alone_beside_pairs,
     rows_alone_inside_runs,
     rows_matched_to_nothing,
+    runs_beside_pairs,
     runs_short_of_copies,
     SvMatcher,
     select_best_per_vcf,
@@ -655,51 +657,59 @@ def find_hits(
         matcher, db_defs, events, best, depth_pairs
     )
     best = list(beside_a_deletion.matches)
-    # A loss row matched alone and, with a gain in the facing gene, to a pair
-    # of definitions: the pair takes its copies first, and the row alone is
-    # entered with the copies left.
-    beside_pairs = rows_alone_beside_pairs(best, depth_pairs.matches)
-    after_pairs = []
-    for match in best:
-        found = next((f for f in beside_pairs if f.match is match), None)
-        if found is None:
-            after_pairs.append(match)
-        elif found.left is not None:
-            after_pairs.append(found.left)
-        else:
-            logger.debug(
-                f"SV row matched alone not entered, a loss and a gain matched "
-                f"to a pair of definitions take every copy it has lost: "
-                f"sample={vcf.sample} "
-                f"database={match.vcf.chrom}:{match.db.raw} "
-                f"{describe_depth_row(match.vcf)} "
-                f"matched_by={match.matched_by} "
-                f"pair={'+'.join(found.pair.pair.tokens)}"
-            )
-    best = after_pairs
-    # A loss row that fits a recorded shape alone, or a run of loss rows that
-    # fits one, whose rows are all rows of a longer run that fits a shape of
-    # another definition: the longer run takes its copies first, and the row
-    # or shorter run is entered with the copies left. A run left out further
-    # down takes nothing and asks nothing of its rows, so they are worked out
-    # again without it.
-    before_runs = best
+    # A run of loss rows entered with copies added by a row of it that fits a
+    # shape of its definition alone, that row being also the loss of a pair
+    # of definitions: the pair takes its copies before the row alone, so the
+    # run is entered without them.
+    to_pairs = runs_beside_pairs(best, depth_pairs.matches)
+    alone_gave_pairs = {id(found.left): found.to_pair for found in to_pairs}
+    best = [
+        next((found.left for found in to_pairs if found.match is match), match)
+        for match in best
+    ]
+    # Who takes the copies a loss row has lost, in turn. A run of loss rows
+    # that fits a recorded shape takes its copies from each of its rows
+    # first, a longer run before a shorter one inside it. A loss and a gain
+    # matched to a pair of definitions take theirs next, of the copies the
+    # runs leave the loss row. A loss row matched alone is entered with the
+    # copies left after both. A run left out further down takes nothing and
+    # asks nothing of its rows, so all of it is worked out again without it.
+    given_rows = best
     runs_out: list = []
     while True:
-        inside_runs = rows_alone_inside_runs(before_runs, runs_out)
+        beside_runs = pairs_beside_runs(given_rows, depth_pairs.matches, runs_out)
+        pairs_entered = []
+        for pair in depth_pairs.matches:
+            found = next((f for f in beside_runs if f.pair is pair), None)
+            if found is None:
+                pairs_entered.append(pair)
+            elif found.left is not None:
+                pairs_entered.append(found.left)
+        beside_pairs = rows_alone_beside_pairs(given_rows, pairs_entered)
+        # Each match as it was given and as it stands beside the pairs.
+        before_runs = []
+        for match in given_rows:
+            found = next((f for f in beside_pairs if f.match is match), None)
+            if found is None:
+                before_runs.append((match, match))
+            elif found.left is not None:
+                before_runs.append((match, found.left))
+        inside_runs = rows_alone_inside_runs(
+            [beside for _, beside in before_runs], runs_out
+        )
         # Each match as it was given and as it is to be entered.
         entered = []
-        for match in before_runs:
-            found = next((f for f in inside_runs if f.match is match), None)
+        for given, beside in before_runs:
+            found = next((f for f in inside_runs if f.match is beside), None)
             if found is None:
-                entered.append((match, match))
+                entered.append((given, beside))
             elif found.left is not None:
-                entered.append((match, found.left))
+                entered.append((given, found.left))
         best = [as_entered for _, as_entered in entered]
         # A loss row asked for by a run that fits a recorded shape and, alone,
         # by a definition matched only by its exons: the guess gives way to
         # the run.
-        given_up = guesses_given_up_for_runs(best, depth_pairs.matches)
+        given_up = guesses_given_up_for_runs(best, pairs_entered)
         best = [
             match
             for match in best
@@ -714,7 +724,7 @@ def find_hits(
             if any(as_entered is match for match in best)
             and not any(given is out for out in runs_out)
         ]
-        short_now = runs_short_of_copies(asking, depth_pairs.matches)
+        short_now = runs_short_of_copies(asking, pairs_entered)
         newly_out = [
             given
             for given, as_entered in entered
@@ -724,8 +734,25 @@ def find_hits(
             break
         runs_out.extend(newly_out)
     short_of_copies = [
-        match for match in before_runs if any(match is out for out in runs_out)
+        match for match in given_rows if any(match is out for out in runs_out)
     ]
+    # The copies a row alone gave a pair and not its run, by the run entered.
+    alone_to_pairs = {
+        id(as_entered): alone_gave_pairs[id(given)]
+        for given, as_entered in entered
+        if id(given) in alone_gave_pairs
+    }
+    for found in beside_pairs:
+        if found.left is None:
+            logger.debug(
+                f"SV row matched alone not entered, a loss and a gain matched "
+                f"to a pair of definitions take every copy it has lost: "
+                f"sample={vcf.sample} "
+                f"database={found.match.vcf.chrom}:{found.match.db.raw} "
+                f"{describe_depth_row(found.match.vcf)} "
+                f"matched_by={found.match.matched_by} "
+                f"pair={'+'.join(found.pair.pair.tokens)}"
+            )
     for found in inside_runs:
         if found.left is None and found.match.vcf.pieces:
             logger.debug(
@@ -850,6 +877,8 @@ def find_hits(
                         f"copies_added="
                         f"{copies_lost(match.vcf) - copies_lost(match.written)}"
                     )
+                if id(match) in alone_to_pairs:
+                    to_a_pair += f" copies_to_pair={alone_to_pairs[id(match)]}"
             elif match.written is not None:
                 gone = copies_lost(match.written) - copies_lost(match.vcf)
                 to_a_pair = f" GT_written={as_written.get('GT', '.')}"
@@ -924,12 +953,34 @@ def find_hits(
         return sorted(genotype.replace("|", "/").split("/"))
 
     for depth_match in depth_pairs.matches:
+        # A run of loss rows that holds the loss row takes its copies first.
+        beside_run = next((f for f in beside_runs if f.pair is depth_match), None)
+        to_runs = ""
+        if beside_run is not None:
+            if beside_run.left is None:
+                logger.debug(
+                    f"SV loss and gain not entered, a run of loss rows that "
+                    f"fits a recorded shape takes every copy the loss row has "
+                    f"lost: sample={vcf.sample} "
+                    f"database={'+'.join(depth_match.pair.tokens)} "
+                    f"source=depth {depth_match.source} "
+                    f"matched_by={depth_match.matched_by} "
+                    f"run="
+                    + ",".join(
+                        f"{run.vcf.chrom}:{run.db.raw}[{run.matched_by}]"
+                        for run in beside_run.runs
+                    )
+                )
+                continue
+            to_runs = f"copies_to_run={beside_run.to_runs} "
+            depth_match = beside_run.left
         tokens = depth_match.pair.tokens
         stated = (
             f"sample={vcf.sample} database={'+'.join(tokens)} "
             f"source=depth {depth_match.source} "
             f"copies_lost={depth_match.copies[0]} "
-            f"copies_gained={depth_match.copies[1]} GT={depth_match.genotype} "
+            f"copies_gained={depth_match.copies[1]} {to_runs}"
+            f"GT={depth_match.genotype} "
             f"PS={depth_match.phase_set} FILTER={depth_match.filter_value} "
             f"matched_by={depth_match.matched_by}"
         )

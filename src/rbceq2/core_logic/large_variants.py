@@ -4139,7 +4139,8 @@ def runs_short_of_copies(
     longer one is read with the copies the longer one left it
     (``rows_alone_inside_runs``). A loss and a gain matched
     to a pair of definitions take the copies of their genotype from the loss
-    row. A depth row or run that
+    row, or those the runs that hold the row leave it
+    (``pairs_beside_runs``). A depth row or run that
     agrees with a typed row counts as a reading too. A row with fewer copies
     lost than its run is read with gives what it has: the rest was counted
     from a loss in the facing gene (``deletions_beside_exchanges``).
@@ -4297,8 +4298,9 @@ def rows_alone_beside_pairs(
     nothing.
 
     Only a row of the file that states a loss from depth alone is read so. A
-    run of loss rows is left to ``runs_short_of_copies``; a typed row, and a
-    depth row that agrees with one, stand as they are.
+    run of loss rows takes its copies before the pair (``pairs_beside_runs``,
+    ``runs_beside_pairs``); a typed row, and a depth row that agrees with
+    one, stand as they are.
 
     Args:
         matches (Iterable[MatchResult]): The matches to be entered, one for
@@ -4453,6 +4455,200 @@ def rows_alone_inside_runs(
     return [found[at] for at in sorted(found)]
 
 
+def _copies_called(genotype: str) -> int:
+    """How many alleles of a genotype are called as an alternate."""
+    return sum(
+        1 for allele in re.split(r"[/|]", genotype) if allele not in ("", ".", "0")
+    )
+
+
+@dataclass(frozen=True)
+class RunBesideAPair:
+    """A run entered with copies a row of it added, which a pair takes first.
+
+    Attributes:
+        match (MatchResult): The run, as it was to be entered.
+        pair (LossAndGainMatch): The loss and the gain matched to a pair of
+            definitions, the loss being a row of the run that fits a shape of
+            the run's definition alone.
+        to_pair (int): The copies of that row that go to the pair and not to
+            the run.
+        left (MatchResult): The run to enter in its place.
+    """
+
+    match: MatchResult
+    pair: "LossAndGainMatch"
+    to_pair: int
+    left: MatchResult
+
+
+def runs_beside_pairs(
+    matches: Iterable[MatchResult], pairs: Iterable["LossAndGainMatch"]
+) -> list[RunBesideAPair]:
+    """Give the runs entered with copies of a row alone that a pair takes first.
+
+    A run of loss rows is entered with copies added where a row of it fits a
+    shape of the run's definition alone and has lost more copies than the run
+    is read with (``SvMatcher.match``). That row can also be, with a gain in
+    the facing gene, the loss of a pair of definitions. The run takes the
+    copies it is read with first (``pairs_beside_runs``) and the pair takes
+    its copies before the row alone (``rows_alone_beside_pairs``). So of the
+    copies the run leaves on the row the pair takes as many as its genotype
+    calls, and only the rest are added to the run.
+
+    A shorter run of the run's rows that added copies is a run, and keeps
+    them before the pair. A run that a longer run has taken copies from is
+    left as it is.
+
+    Args:
+        matches (Iterable[MatchResult]): The matches to be entered, one for
+            each row or run (``select_best_per_vcf``).
+        pairs (Iterable[LossAndGainMatch]): The losses and gains matched to
+            pairs of definitions (``losses_and_gains_of_file``).
+
+    Returns:
+        list[RunBesideAPair]: One for each run entered with fewer copies
+        added, in the order its match was given.
+    """
+    by_loss = {_row_key(pair.loss): pair for pair in pairs}
+    found: list[RunBesideAPair] = []
+    for match in matches:
+        run = match.written
+        if run is None or not run.pieces or not match.alone or match.to_runs:
+            continue
+        own = copies_lost(run)
+        added = copies_lost(match.vcf) - own
+        if added < 1:
+            continue
+        first: tuple["LossAndGainMatch", int] | None = None
+        still = 0
+        for row in match.alone:
+            beyond = copies_lost(row.vcf) - own
+            pair = None if row.vcf.pieces else by_loss.get(_row_key(row.vcf))
+            to_pair = 0
+            if pair is not None:
+                to_pair = min(_copies_called(pair.genotype), max(beyond, 0))
+                if to_pair and first is None:
+                    first = (pair, to_pair)
+            still = max(still, beyond - to_pair)
+        if first is None or still == added:
+            continue
+        found.append(
+            RunBesideAPair(
+                match=match,
+                pair=first[0],
+                to_pair=first[1],
+                left=(
+                    replace(match, vcf=_with_copies(run, own + still))
+                    if still
+                    else replace(match, vcf=run, written=None)
+                ),
+            )
+        )
+    return found
+
+
+@dataclass(frozen=True)
+class PairBesideRuns:
+    """A loss and a gain matched to a pair, whose loss row runs take from first.
+
+    Attributes:
+        pair (LossAndGainMatch): The loss and the gain, as they were matched.
+        runs (tuple[MatchResult, ...]): The runs of loss rows to be entered
+            that hold the loss row, as they are entered.
+        to_runs (int): How many of the copies the pair's genotype calls the
+            runs leave it without.
+        left (LossAndGainMatch | None): The match to enter in its place, with
+            the copies the runs leave the loss row, unphased. None where they
+            leave none, and the pair enters nothing.
+    """
+
+    pair: "LossAndGainMatch"
+    runs: tuple[MatchResult, ...]
+    to_runs: int
+    left: "LossAndGainMatch | None"
+
+
+def pairs_beside_runs(
+    matches: Iterable[MatchResult],
+    pairs: Iterable["LossAndGainMatch"],
+    left_out: Iterable[MatchResult] = (),
+) -> list[PairBesideRuns]:
+    """Give the pairs whose loss row is a row of a run that leaves it too few copies.
+
+    A loss row can be asked for twice: as one of a run of loss rows that fits
+    a recorded shape, and, with a gain in the facing gene, as the loss of a
+    pair of definitions. The run accounts for every loss row of it; the pair
+    accounts for one of them and the gain, and a stretch replaced on a copy
+    leaves the rows beside it with that copy. So the run takes its copies
+    from the row first, as many as it is entered with
+    (``rows_alone_inside_runs``), and the pair is entered with the copies
+    left where those are fewer than its genotype calls: unphased, since no
+    row says which chromosome each of the two is on. Where none is left the
+    pair enters nothing, and its gain is read as nothing.
+
+    A pair whose loss row has copies enough for both is not given: it is
+    entered as it was matched.
+
+    Args:
+        matches (Iterable[MatchResult]): The matches to be entered, one for
+            each row or run (``select_best_per_vcf``).
+        pairs (Iterable[LossAndGainMatch]): The losses and gains matched to
+            pairs of definitions (``losses_and_gains_of_file``).
+        left_out (Iterable[MatchResult]): Runs among ``matches`` that are not
+            to be entered (``runs_short_of_copies``). They take nothing.
+
+    Returns:
+        list[PairBesideRuns]: One for each such pair, in the order given.
+    """
+    held = list(matches)
+    left_out = list(left_out)
+    inside = {id(got.match): got for got in rows_alone_inside_runs(held, left_out)}
+    runs: list[MatchResult] = []
+    for match in held:
+        if (
+            not match.vcf.pieces
+            or depth_direction(match.vcf) != LOSS
+            or any(match is out for out in left_out)
+        ):
+            continue
+        got = inside.get(id(match))
+        if got is None:
+            runs.append(match)
+        elif got.left is not None:
+            runs.append(got.left)
+    found: list[PairBesideRuns] = []
+    for pair in pairs:
+        row = pair.loss
+        holding = [run for run in runs if _row_key(row) in _rows_of(run.vcf)]
+        if not holding:
+            continue
+        taken = sum(min(copies_lost(run.vcf), copies_lost(row)) for run in holding)
+        asked = _copies_called(pair.genotype)
+        left = copies_lost(row) - taken
+        if asked <= left:
+            continue
+        if left < 1:
+            found.append(
+                PairBesideRuns(pair=pair, runs=tuple(holding), to_runs=asked, left=None)
+            )
+            continue
+        alleles = len(re.split(r"[/|]", pair.genotype))
+        found.append(
+            PairBesideRuns(
+                pair=pair,
+                runs=tuple(holding),
+                to_runs=asked - left,
+                left=replace(
+                    pair,
+                    genotype="/".join(["0"] * (alleles - left) + ["1"] * left),
+                    phase_set=".",
+                ),
+            )
+        )
+    return found
+
+
 def pair_defs(db_defs: Iterable[SvDef], exons: CodingExons) -> list[ExchangeDef]:
     """Give the pairs of definitions that state one stretch replaced by another.
 
@@ -4538,7 +4734,9 @@ class LossAndGainMatch:
             as the two rows state them.
         genotype (str): The smaller of the two numbers of copies, written as
             a genotype of as many alleles as the loss row's has. Phased only
-            where ``genotype_of_loss_and_gain`` says so.
+            where ``genotype_of_loss_and_gain`` says so. Fewer copies,
+            unphased, where a run of loss rows that holds the loss row
+            takes its copies first (``pairs_beside_runs``).
         phase_set (str): The phase set of a phased genotype, or ``.``.
         filter_value (str): ``PASS`` when both rows are; otherwise every other
             FILTER value the two carry, in order, joined by ``;``.

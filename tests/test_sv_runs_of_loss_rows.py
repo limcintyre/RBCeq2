@@ -592,23 +592,17 @@ class TestThroughTheProgram(unittest.TestCase):
         (line,) = selected
         self.assertIn("database=1:25300945_DEL_5784+1:25385710_INS_6431 source=depth", line)
 
-    def test_made_up_a_run_left_out_for_want_of_copies_is_written_to_the_debug_record(self):
+    def test_made_up_a_run_takes_its_copies_before_a_loss_and_a_gain(self):
+        # HG03577's rows with one copy lost on the middle row: too few for
+        # the run and the pair. The run is entered and the pair is not.
         rows = (HG03577[0], loss(25294315, 25310557), HG03577[2], HG03577[3])
-        _, _, selected, left_out = self.run_rows(*rows)
-        self.assertEqual(
-            left_out,
-            [
-                "SV run of loss rows not entered, a row has fewer copies lost "
-                "than is asked of it: sample=named_sample "
-                "database=1:25272547_DEL_59419 "
-                "rows=loss=1:25271073-25294011(GT=0/1,CN=1)"
-                "+loss=1:25294315-25310557(GT=0/1,CN=1)"
-                "+loss=1:25310558-25331683(GT=0/1,CN=1) "
-                "matched_by=form(sv_forms.tsv:11)"
-            ],
-        )
+        genotypes, _, selected, left_out = self.run_rows(*rows)
+        self.assertEqual(left_out, [])
         (line,) = selected
-        self.assertIn("database=1:25300945_DEL_5784+1:25385710_INS_6431 source=depth", line)
+        self.assertIn(
+            "database=1:25272547_DEL_59419 source=1:25271073_loss_25331683", line
+        )
+        self.assertEqual(genotypes["RHD"], "RHD*01N.01/RHD*10.00")
 
     def test_made_up_a_run_that_agrees_with_a_typed_row_is_named_with_its_rows(self):
         lines = []

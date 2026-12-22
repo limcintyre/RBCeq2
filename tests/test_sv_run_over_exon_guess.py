@@ -192,29 +192,28 @@ class TestWhereNothingIsGivenUp(Made):
         self.assertEqual([m.db.raw for m in best], [RHD_DELETION])
         self.assertEqual(guesses_given_up_for_runs(best, pairs), [])
 
-    def test_made_up_not_ruled_a_run_short_for_another_reason_keeps_the_guess(self):
+    def test_made_up_a_run_short_for_another_reason_keeps_the_guess(self):
         # A gain over RHCE coding exons 1 to 3 faces the first row, and the
-        # two are matched to a pair of definitions. The run is short of
-        # copies on its first row whether or not the guess is left out, so it
-        # is left out and the guess stands. What a run and a loss and gain
-        # that ask for one row should give is not ruled; this is what is
-        # built.
+        # two are matched to a pair of definitions. Given the pair as it was
+        # matched, the run is short of copies on its first row whether or not
+        # the guess is left out, and nothing is given up.
         rows = (EXONS_1_TO_3_ROW, EXONS_7_TO_10_ROW, gain(25400000, 25423000))
         best, pairs = self.readings(*rows)
         self.assertEqual(len(pairs), 1)
         self.assertEqual(guesses_given_up_for_runs(best, pairs), [])
+        # The program gives the pairs as they are entered. The run takes its
+        # copies before the pair, which is then not entered, and the guess is
+        # given up for the run.
+        (guess,) = guesses_given_up_for_runs(best, [])
+        self.assertEqual(guess.db.raw, EXONS_7_TO_10)
         _, entered, written = self.program(*rows)
+        self.assertEqual(entered, {(f"1:{RHD_DELETION}", "form(sv_forms.tsv:11)")})
+        self.assertEqual([line for line in written if line.startswith(RUN_LEFT_OUT)], [])
+        self.assertEqual(len([line for line in written if line.startswith(GIVEN_UP)]), 1)
         self.assertEqual(
-            entered,
-            {
-                (f"1:{EXONS_7_TO_10}", "best_guess_exons(RHD:7-10)"),
-                (
-                    "1:25272547_DEL_18244+1:25402595_INS_18269",
-                    "exons_lost_and_gained(RHD:1-3<RHCE:1-3)",
-                ),
-            },
+            len([line for line in written if line.startswith("SV loss and gain not entered")]),
+            1,
         )
-        self.assertEqual(len([line for line in written if line.startswith(RUN_LEFT_OUT)]), 1)
 
     def test_made_up_not_ruled_a_row_lost_on_both_copies_gives_up_its_guess(self):
         # The second row has lost both copies. The run is read with one, and
