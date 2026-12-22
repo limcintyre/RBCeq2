@@ -217,19 +217,18 @@ class TestThroughTheProgram(unittest.TestCase):
         self.assertEqual(genotypes["RHD"], "RHD*10.00/RHD*10.00")
 
     def test_made_up_the_shape_that_ends_after_exon_9_with_a_gain_facing_it(self):
-        # Not ruled, and in no file measured: HG01990's row with one more copy
-        # of RHCE exons 1 to 9. The one lost copy is read twice, as the
-        # whole-gene deletion by its recorded shape and as the exchange of
-        # exons 1 to 9.
+        # In no file measured: HG01990's row with one more copy of RHCE exons
+        # 1 to 9. The one lost copy is read once, as the exchange of exons 1
+        # to 9: the pair takes it before the deletion's recorded shape does
+        # (test_sv_row_alone_beside_a_pair.py).
         gain = depth_row(25366000, 25421000, "<DUP>", "./1:3")
         genotypes, selected = self.run_rows(*HG01990, gain)
         self.assertEqual(
-            genotypes["RHD"],
-            "RHD*01N.01/RHD*01N.02,RHD*01N.01/RHD*10.00,RHD*01N.02/RHD*10.00",
+            genotypes["RHD"], "RHD*10.00/RHD*10.00,RHD*01N.02/RHD*10.00"
         )
         self.assertEqual(
             [line.split(" matched_by=")[1].split(" ")[0] for line in selected],
-            [LINE_18, "exons_lost_and_gained(RHD:1-9<RHCE:1-9)"],
+            ["exons_lost_and_gained(RHD:1-9<RHCE:1-9)"],
         )
 
 

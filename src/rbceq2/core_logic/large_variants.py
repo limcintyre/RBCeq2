@@ -1096,6 +1096,10 @@ class MatchResult:
             was matched to by its exons, where it was matched by them to
             several and kept for this one (``select_best_per_vcf``). The debug
             record names them. Empty otherwise.
+        written (SvEvent | None): The row as the file writes it, where a pair
+            of definitions took some of the copies it has lost and ``vcf``
+            holds the copies left (``rows_alone_beside_pairs``). None
+            otherwise.
     """
 
     db: SvDef
@@ -1110,6 +1114,7 @@ class MatchResult:
     beside: tuple[SvEvent, ...] = ()
     beside_exons: tuple[CodingExon, ...] = ()
     alike: tuple[str, ...] = ()
+    written: SvEvent | None = None
 
     @property
     def matched_by(self) -> str:
@@ -3985,9 +3990,10 @@ def runs_short_of_copies(
     """Give the matched runs whose rows have fewer copies lost than is asked.
 
     Every reading of a loss row takes copies from it. A row matched alone
-    takes all it has lost. A run takes, from each of its rows, the copies the
-    run is read with, so a row that has lost more keeps the rest for one
-    other reading. A loss and a gain matched to a pair of definitions take
+    takes all it has lost, or what a pair of definitions has left it
+    (``rows_alone_beside_pairs``). A run takes, from each of its rows, the
+    copies the run is read with, so a row that has lost more keeps the rest
+    for one other reading. A loss and a gain matched to a pair of definitions take
     the copies of their genotype from the loss row. A depth row or run that
     agrees with a typed row counts as a reading too. A row with fewer copies
     lost than its run is read with gives what it has: the rest was counted
@@ -4099,6 +4105,94 @@ def guesses_given_up_for_runs(
         [run for run in short if not any(run is other for other in still_short)]
     )
     return [match for match in guesses if key(match.vcf) in now_entered]
+
+
+@dataclass(frozen=True)
+class RowBesideAPair:
+    """A loss row matched alone whose lost copies a pair of definitions takes first.
+
+    Attributes:
+        match (MatchResult): The row matched alone, as it was to be entered.
+        pair (LossAndGainMatch): The loss and the gain matched to a pair of
+            definitions, the loss being that row.
+        left (MatchResult | None): The match to enter in its place: the row
+            with the copies the pair leaves it. None where the pair takes
+            every copy the row has lost, and the row alone enters nothing.
+    """
+
+    match: MatchResult
+    pair: "LossAndGainMatch"
+    left: MatchResult | None
+
+
+def rows_alone_beside_pairs(
+    matches: Iterable[MatchResult], pairs: Iterable["LossAndGainMatch"]
+) -> list[RowBesideAPair]:
+    """Give the loss rows matched alone that are also the loss of a pair.
+
+    A loss row can be asked for twice: alone, matched to a single definition
+    through a recorded shape or by its exons, and with a gain in the facing
+    gene, matched to a pair of definitions. The gain tells the two apart. A
+    deletion writes none; a loss and a gain over the same exons state a
+    stretch replaced. So the pair takes its copies from the row first, as many
+    as its genotype calls.
+
+    The copies the row has lost beyond those are read as the single
+    definition: both copies lost and one gained is the pair on one chromosome
+    and the single definition on the other. The genotype is then written with
+    the copies left and unphased, since no row says which chromosome each of
+    the two is on. Where the pair takes every copy, the row alone enters
+    nothing.
+
+    Only a row of the file that states a loss from depth alone is read so. A
+    run of loss rows is left to ``runs_short_of_copies``; a typed row, and a
+    depth row that agrees with one, stand as they are.
+
+    Args:
+        matches (Iterable[MatchResult]): The matches to be entered, one for
+            each row or run (``select_best_per_vcf``).
+        pairs (Iterable[LossAndGainMatch]): The losses and gains matched to
+            pairs of definitions (``losses_and_gains_of_file``).
+
+    Returns:
+        list[RowBesideAPair]: One for each such row, in the order its match
+        was given.
+    """
+
+    def key(row: SvEvent) -> tuple:
+        return (row.chrom, row.pos, row.end, row.alt, row.id)
+
+    def called(genotype: str) -> int:
+        return sum(
+            1 for allele in re.split(r"[/|]", genotype) if allele not in ("", ".", "0")
+        )
+
+    by_loss = {key(pair.loss): pair for pair in pairs}
+    found: list[RowBesideAPair] = []
+    for match in matches:
+        row = match.vcf
+        if row.pieces or depth_direction(row) != LOSS or key(row) not in by_loss:
+            continue
+        pair = by_loss[key(row)]
+        left = copies_lost(row) - called(pair.genotype)
+        if left < 1:
+            found.append(RowBesideAPair(match=match, pair=pair, left=None))
+            continue
+        values = _sample_values(row)
+        alleles = len(_genotype_alleles(row))
+        values["GT"] = "/".join(["0"] * (alleles - left) + ["1"] * left)
+        if "PS" in values:
+            values["PS"] = "."
+        read = replace(
+            row,
+            sample_value=":".join(values[name] for name in row.sample_fmt.split(":")),
+        )
+        found.append(
+            RowBesideAPair(
+                match=match, pair=pair, left=replace(match, vcf=read, written=row)
+            )
+        )
+    return found
 
 
 def pair_defs(db_defs: Iterable[SvDef], exons: CodingExons) -> list[ExchangeDef]:

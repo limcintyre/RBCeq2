@@ -187,7 +187,10 @@ places, and its FILTER is `PASS` only when both rows are. A row that is in two s
 matches enters neither, and half of a pair is never entered from one depth row.
 Where the junctions and the depth rows of one file name the same pair, it is
 entered once, from the junctions; the sample is refused if the two give different
-genotypes.
+genotypes. A loss row that fits a recorded loss shape of a single definition and,
+with a gain, a pair of definitions gives its lost copies to the pair first, since a
+deletion writes no gain. The copies it has lost beyond those are read as the single
+definition, unphased; where none is left, the row alone enters nothing.
 
 A whole-gene RHD deletion on one chromosome beside a stretch of RHD given to RHCE
 on the other writes no gain in depth: the deletion takes the copy the exchange
@@ -210,9 +213,9 @@ uncalled agreeing with either call; the sample is refused where it does not.
 
 With `--debug`, every row entered is recorded with how it was matched
 (`matched_by`). What is read and enters nothing is recorded too: a loss and a gain
-that match no pair, a run of loss rows left out, and every other row on which the
-sample calls an alternate allele that holds a coding exon and is matched to no
-definition.
+that match no pair, a run of loss rows left out, a row whose lost copies a pair
+takes, and every other row on which the sample calls an alternate allele that holds
+a coding exon and is matched to no definition.
 
 ### FILTER and missing data
 

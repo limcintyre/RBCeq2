@@ -66,6 +66,7 @@ from rbceq2.core_logic.large_variants import (
     LossBesideDeletionMatch,
     SvReader,
     claim_of,
+    copies_lost,
     deletions_beside_exchanges,
     describe_depth_row,
     describe_exons,
@@ -82,6 +83,7 @@ from rbceq2.core_logic.large_variants import (
     losses_and_gains_of_file,
     pair_defs,
     read_windows,
+    rows_alone_beside_pairs,
     rows_matched_to_nothing,
     runs_short_of_copies,
     SvMatcher,
@@ -652,6 +654,28 @@ def find_hits(
         matcher, db_defs, events, best, depth_pairs
     )
     best = list(beside_a_deletion.matches)
+    # A loss row matched alone and, with a gain in the facing gene, to a pair
+    # of definitions: the pair takes its copies first, and the row alone is
+    # entered with the copies left.
+    beside_pairs = rows_alone_beside_pairs(best, depth_pairs.matches)
+    after_pairs = []
+    for match in best:
+        found = next((f for f in beside_pairs if f.match is match), None)
+        if found is None:
+            after_pairs.append(match)
+        elif found.left is not None:
+            after_pairs.append(found.left)
+        else:
+            logger.debug(
+                f"SV row matched alone not entered, a loss and a gain matched "
+                f"to a pair of definitions take every copy it has lost: "
+                f"sample={vcf.sample} "
+                f"database={match.vcf.chrom}:{match.db.raw} "
+                f"{describe_depth_row(match.vcf)} "
+                f"matched_by={match.matched_by} "
+                f"pair={'+'.join(found.pair.pair.tokens)}"
+            )
+    best = after_pairs
     # A loss row asked for by a run that fits a recorded shape and, alone, by
     # a definition matched only by its exons: the guess gives way to the run.
     given_up = guesses_given_up_for_runs(best, depth_pairs.matches)
@@ -726,13 +750,28 @@ def find_hits(
             also_fits = (
                 f" also_fits={','.join(match.alike)}" if match.alike else ""
             )
+            # A row that gave some of its lost copies to a pair of
+            # definitions says what it wrote and what the pair took.
+            to_a_pair = ""
+            if match.written is not None:
+                as_written = dict(
+                    zip(
+                        match.written.sample_fmt.split(":"),
+                        match.written.sample_value.split(":"),
+                    )
+                )
+                to_a_pair = (
+                    f" GT_written={as_written.get('GT', '.')} "
+                    f"copies_to_pair="
+                    f"{copies_lost(match.written) - copies_lost(match.vcf)}"
+                )
             logger.debug(
                 f"Selected SV evidence: sample={vcf.sample} database={db_token} "
                 f"source={match.variant} POS={match.vcf.pos} END={match.vcf.end} "
                 f"SVLEN={match.vcf.svlen} GT={metrics.get('GT', '.')} "
                 f"PS={metrics['PS']} FILTER={match.vcf.filter_value} "
                 f"matched_by={match.matched_by}{also_fits}"
-                f"{claim_written}{gain_read}{rows_written}"
+                f"{claim_written}{gain_read}{to_a_pair}{rows_written}"
             )
             # A depth row matched to the same definition is not entered: the
             # typed row has the breakpoints. It gave the same genotype.
