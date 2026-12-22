@@ -194,7 +194,10 @@ definition, unphased; where none is left, the row alone enters nothing. A loss r
 that fits a recorded loss shape alone and is one of a run of loss rows that fits a
 longer shape gives its lost copies to the run first, since a deletion that ends at
 the row writes no loss beside it. The copies left are read as the row alone, and
-are added to the run's where both are shapes of one definition.
+are added to the run's where both are shapes of one definition. A run of loss rows
+whose rows are all rows of a longer run that fits another shape is read the same
+way, the longer run first. Two runs that overlap, neither inside the other, are
+both left out where a row they share has lost too few copies for both.
 
 A whole-gene RHD deletion on one chromosome beside a stretch of RHD given to RHCE
 on the other writes no gain in depth: the deletion takes the copy the exchange

@@ -1100,14 +1100,16 @@ class MatchResult:
             of definitions or a run of loss rows took some of the copies it
             has lost and ``vcf`` holds the copies left
             (``rows_alone_beside_pairs``, ``rows_alone_inside_runs``). For a
-            run, the run as its rows give it, where ``vcf`` also holds copies
-            added from rows of it that fit a shape of the same definition
-            alone (``alone``). None otherwise.
+            run, the run as its rows give it, where ``vcf`` holds the copies a
+            longer run left it, or holds copies added from rows of it that
+            fit a shape of the same definition without the others
+            (``alone``). None otherwise.
         to_runs (int): How many of the copies ``written`` has lost went to
             runs of loss rows (``rows_alone_inside_runs``). 0 otherwise.
         alone (tuple[MatchResult, ...]): For a run, the matches of its rows
-            that fit a recorded shape of the same definition alone. The run
-            is entered for them (``SvMatcher.match``). Empty otherwise.
+            that fit a recorded shape of the same definition without the
+            others: one row alone, or a shorter run of them. The run is
+            entered for them (``SvMatcher.match``). Empty otherwise.
     """
 
     db: SvDef
@@ -1516,13 +1518,14 @@ class SvMatcher:
             and (r.db.id, r.db.raw, r.db.chrom) in called
         }
         beside_typed: dict[tuple[str, str, str], list[MatchResult]] = {}
-        # A loss row that fits a shape alone and is a row of a run matched to
-        # the same definition is set aside: the run is compared without it.
-        in_runs: dict[tuple[str, str, str], set[tuple]] = {}
+        # A loss row that fits a shape alone, or a run of loss rows that fits
+        # one, whose rows are all rows of a longer run matched to the same
+        # definition is set aside: the longer run is compared without it.
+        in_runs: dict[tuple[str, str, str], list[frozenset[tuple]]] = {}
         for r in results:
             if r.vcf.pieces:
-                in_runs.setdefault((r.db.id, r.db.raw, r.db.chrom), set()).update(
-                    _row_key(piece) for piece in r.vcf.pieces
+                in_runs.setdefault((r.db.id, r.db.raw, r.db.chrom), []).append(
+                    _rows_of(r.vcf)
                 )
         alone: dict[tuple[str, str, str], list[MatchResult]] = {}
         without_alone: dict[tuple[str, str, str], list[MatchResult]] = {}
@@ -1541,9 +1544,8 @@ class SvMatcher:
             keep_closest(best, key, r)
             if (
                 r.form is not None
-                and not r.vcf.pieces
                 and depth_direction(r.vcf) == LOSS
-                and _row_key(r.vcf) in in_runs.get(key, ())
+                and any(_rows_of(r.vcf) < rows for rows in in_runs.get(key, ()))
             ):
                 alone.setdefault(key, []).append(r)
             else:
@@ -1597,28 +1599,32 @@ class SvMatcher:
     def _run_before_rows_alone(
         self, closest: Iterable[MatchResult], alone: Iterable[MatchResult]
     ) -> MatchResult | None:
-        """Take a run over its rows that fit a shape of its definition alone.
+        """Take a run over rows of it that fit a shape of its definition.
 
         The run is read with the fewest copies lost on any of its rows. A row
-        of it that fits a shape of the same definition alone, and has lost
-        more copies than that, has the definition on another copy too: the
-        run is then entered with those copies added, unphased, and keeps the
-        run as its rows give it (``written``). Several such rows that have
-        copies left state the other copy once, so the most left on any of
-        them is added, not their sum.
+        of it that fits a shape of the same definition alone, or a shorter
+        run of its rows that fits one, and has lost more copies than that,
+        has the definition on another copy too: the run is then entered with
+        those copies added, unphased, and keeps the run as its rows give it
+        (``written``). A shorter run counts the fewest copies lost on any of
+        its own rows. Several such rows or runs that have copies left state
+        the other copy once, so the most left on any of them is added, not
+        their sum.
 
         Args:
             closest (Iterable[MatchResult]): The closest matches to one
-                definition once the rows in ``alone`` are set aside.
+                definition once the matches in ``alone`` are set aside.
             alone (Iterable[MatchResult]): The matches to that definition of
-                loss rows that fit a recorded shape alone and are rows of a
+                loss rows that fit a recorded shape alone, and of runs of
+                loss rows that fit one, whose rows are all rows of a longer
                 run matched to it.
 
         Returns:
-            MatchResult | None: The run's match, naming the rows in ``alone``.
-            None where there is no such row, where the closest matches state
-            different evidence or are not a run, or where the run does not
-            hold every such row: the definition is then chosen as any other.
+            MatchResult | None: The run's match, naming the matches in
+            ``alone``. None where there is none, where the closest matches
+            state different evidence or are not a run, or where the run does
+            not hold every row of them: the definition is then chosen as any
+            other.
         """
         closest = list(closest)
         alone = sorted(
@@ -1629,8 +1635,10 @@ class SvMatcher:
         if len({self._evidence_key(match.vcf) for match in closest}) > 1:
             return None
         run = closest[0]
-        rows = {_row_key(piece) for piece in run.vcf.pieces}
-        if any(_row_key(match.vcf) not in rows for match in alone):
+        if not run.vcf.pieces:
+            return None
+        rows = _rows_of(run.vcf)
+        if any(not _rows_of(match.vcf) < rows for match in alone):
             return None
         taken = copies_lost(run.vcf)
         left = max(copies_lost(match.vcf) - taken for match in alone)
@@ -3848,6 +3856,11 @@ def _row_key(row: "SvEvent") -> tuple:
     return (row.chrom, row.pos, row.end, row.alt, row.id)
 
 
+def _rows_of(event: "SvEvent") -> frozenset[tuple]:
+    """The rows a row or a run of rows is made of, as their keys."""
+    return frozenset(_row_key(row) for row in (event.pieces or (event,)))
+
+
 def _with_copies(event: "SvEvent", copies: int) -> "SvEvent":
     """Give a loss row or run read with a number of copies lost, unphased.
 
@@ -4122,7 +4135,9 @@ def runs_short_of_copies(
     takes all it has lost, or what a pair of definitions or a run has left
     it (``rows_alone_beside_pairs``, ``rows_alone_inside_runs``). A run takes,
     from each of its rows, the copies the run is read with, so a row that has
-    lost more keeps the rest for one other reading. A loss and a gain matched
+    lost more keeps the rest for one other reading; a run that lies inside a
+    longer one is read with the copies the longer one left it
+    (``rows_alone_inside_runs``). A loss and a gain matched
     to a pair of definitions take the copies of their genotype from the loss
     row. A depth row or run that
     agrees with a typed row counts as a reading too. A row with fewer copies
@@ -4131,8 +4146,11 @@ def runs_short_of_copies(
 
     Where the readings of a row ask for more copies than it has lost, every
     run that holds the row is given here, to be left out; the other readings
-    stand. One reading gives way to a run first: a match of the row alone by
-    its exons (``guesses_given_up_for_runs``).
+    stand. So two runs that overlap, neither inside the other, are both left
+    out where a row they share has too few copies for both: together their
+    rows state one loss that fits neither shape. One reading gives way to a
+    run first: a match of the row alone by its exons
+    (``guesses_given_up_for_runs``).
 
     Args:
         matches (Iterable[MatchResult]): The matches to be entered, one for
@@ -4324,15 +4342,17 @@ def rows_alone_beside_pairs(
 
 @dataclass(frozen=True)
 class RowInsideRuns:
-    """A loss row matched alone whose lost copies runs that hold it take first.
+    """A loss row or run whose lost copies longer runs that hold it take first.
 
     Attributes:
-        match (MatchResult): The row matched alone, as it was to be entered.
+        match (MatchResult): The row matched alone, or the run, as it was to
+            be entered.
         runs (tuple[MatchResult, ...]): The matched runs of loss rows that
-            hold the row, each matched to another definition.
+            hold every row of it and more, each matched to another
+            definition.
         left (MatchResult | None): The match to enter in its place: the row
-            with the copies the runs leave it. None where they take every
-            copy the row has lost, and the row alone enters nothing.
+            or run with the copies the longer runs leave it. None where they
+            take every copy it has lost, and it enters nothing.
     """
 
     match: MatchResult
@@ -4343,7 +4363,7 @@ class RowInsideRuns:
 def rows_alone_inside_runs(
     matches: Iterable[MatchResult], left_out: Iterable[MatchResult] = ()
 ) -> list[RowInsideRuns]:
-    """Give the loss rows matched alone that are also rows of a matched run.
+    """Give the loss rows and runs whose rows are all rows of a longer run.
 
     A loss row can be asked for twice: alone, where it fits a recorded shape
     of one definition, and as one of a run of loss rows that fits a recorded
@@ -4359,10 +4379,21 @@ def rows_alone_inside_runs(
     chromosome each of the two is on. Where the runs take every copy, the row
     alone enters nothing.
 
-    Only a row matched alone through a recorded shape is read so. A row
+    A run of loss rows that fits a recorded shape is read the same way where
+    every row of it is also a row of a longer matched run: one row alone is
+    a run of one row, and how a file cuts a loss into rows does not change
+    what it states. The longer run takes its copies first. The shorter run
+    has lost the fewest copies lost on any of its rows, and is entered with
+    what the longer run leaves of them. The longest are worked out first, so
+    a run that lies inside one and holds another gives the innermost only
+    what it was itself left with. Two runs that overlap, neither inside the
+    other, are not read so (``runs_short_of_copies``).
+
+    Only a row or run matched through a recorded shape is read so. A row
     matched alone by its exons gives way to a run under
-    ``guesses_given_up_for_runs``. A run and a row of it matched to the same
-    definition are one match already (``SvMatcher.match``).
+    ``guesses_given_up_for_runs``. A run and a row or shorter run of it
+    matched to the same definition are one match already
+    (``SvMatcher.match``).
 
     Args:
         matches (Iterable[MatchResult]): The matches to be entered, one for
@@ -4371,8 +4402,8 @@ def rows_alone_inside_runs(
             entered (``runs_short_of_copies``). They take nothing.
 
     Returns:
-        list[RowInsideRuns]: One for each such row, in the order its match
-        was given.
+        list[RowInsideRuns]: One for each such row or run, in the order its
+        match was given.
     """
     held = list(matches)
     left_out = list(left_out)
@@ -4383,41 +4414,43 @@ def rows_alone_inside_runs(
         and depth_direction(match.vcf) == LOSS
         and not any(match is out for out in left_out)
     ]
-    found: list[RowInsideRuns] = []
-    for match in held:
-        row = match.vcf
+    # What each run is read with, once the longer runs have taken theirs.
+    reads = {id(run): copies_lost(run.vcf) for run in runs}
+    found: dict[int, RowInsideRuns] = {}
+    longest_first = sorted(
+        range(len(held)), key=lambda at: (-len(_rows_of(held[at].vcf)), at)
+    )
+    for at in longest_first:
+        match = held[at]
+        event = match.vcf
         if (
-            row.pieces
-            or match.form is None
+            match.form is None
             or match.beside
-            or depth_direction(row) != LOSS
+            or depth_direction(event) != LOSS
+            or any(match is out for out in left_out)
         ):
             continue
-        holding = [
-            run
-            for run in runs
-            if any(_row_key(piece) == _row_key(row) for piece in run.vcf.pieces)
-        ]
-        taken = sum(min(copies_lost(run.vcf), copies_lost(row)) for run in holding)
+        holding = [run for run in runs if _rows_of(event) < _rows_of(run.vcf)]
+        taken = sum(min(reads[id(run)], copies_lost(event)) for run in holding)
         if not taken:
             continue
-        left = copies_lost(row) - taken
+        left = copies_lost(event) - taken
+        if event.pieces:
+            reads[id(match)] = max(left, 0)
         if left < 1:
-            found.append(RowInsideRuns(match=match, runs=tuple(holding), left=None))
+            found[at] = RowInsideRuns(match=match, runs=tuple(holding), left=None)
             continue
-        found.append(
-            RowInsideRuns(
-                match=match,
-                runs=tuple(holding),
-                left=replace(
-                    match,
-                    vcf=_with_copies(row, left),
-                    written=match.written or row,
-                    to_runs=match.to_runs + taken,
-                ),
-            )
+        found[at] = RowInsideRuns(
+            match=match,
+            runs=tuple(holding),
+            left=replace(
+                match,
+                vcf=_with_copies(event, left),
+                written=match.written or event,
+                to_runs=match.to_runs + taken,
+            ),
         )
-    return found
+    return [found[at] for at in sorted(found)]
 
 
 def pair_defs(db_defs: Iterable[SvDef], exons: CodingExons) -> list[ExchangeDef]:

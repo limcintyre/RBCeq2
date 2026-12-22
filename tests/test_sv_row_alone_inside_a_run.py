@@ -45,7 +45,7 @@ from rbceq2.core_logic.large_variants import (
     runs_short_of_copies,
     select_best_per_vcf,
 )
-from rbceq2.core_logic.utils import BeyondLogicError, sub_alleles_relationships
+from rbceq2.core_logic.utils import sub_alleles_relationships
 from rbceq2.db.db import Db, build_antigen_map_for_checks, prepare_db
 from rbceq2.main import find_hits, parse_args
 
@@ -232,12 +232,15 @@ class TestOneDefinition(Read):
         self.assertEqual([(m.matched_by, m.distance) for m in match.alone], [(LINE_18, 200)])
         self.assertEqual(match.vcf.sample_value, "1/1:.")
 
-    def test_made_up_three_rows_that_make_two_runs_are_refused_as_before(self):
+    def test_made_up_three_rows_that_make_two_runs_are_the_longer_run(self):
         # The row alone (line 19), the first two rows (line 18) and all three
-        # (line 11): a row asked for by two runs is not ruled.
-        with self.assertRaises(BeyondLogicError) as refused:
-            self.best(HG00096_AT_RHD, EXONS_8_AND_9, loss(25323029, 25331683))
-        self.assertIn("ambiguous_equal_best_sv_evidence", str(refused.exception.raised_by))
+        # (line 11): the longest run is taken. A run inside a longer run has
+        # its own tests (test_sv_run_inside_a_longer_run).
+        (match,) = self.at(
+            RHD_DELETION, HG00096_AT_RHD, EXONS_8_AND_9, loss(25323029, 25331683)
+        )
+        self.assertEqual((match.matched_by, len(match.vcf.pieces)), (LINE_11, 3))
+        self.assertEqual([m.matched_by for m in match.alone], [LINE_19, LINE_18])
 
 
 class TestTwoDefinitions(Read):
