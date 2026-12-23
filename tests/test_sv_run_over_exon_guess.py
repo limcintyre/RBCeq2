@@ -5,7 +5,9 @@ through a recorded depth shape, and alone, matched by its exons to a
 definition never observed. Where the row has fewer copies lost than the two
 ask for, the match by exons is left out and the run is entered: the run fits
 a shape recorded from carriers and accounts for every row of it, and the
-match by exons is a best guess that accounts for one.
+match by exons is a best guess that accounts for one. Where the row has
+lost more copies than the run is read with, the match by exons is entered
+with the copies the run leaves.
 
 No file measured has such rows, so every row here is made up (GRCh38): the
 whole-gene RHD deletion in a recorded shape, written as loss rows of which
@@ -27,6 +29,7 @@ from rbceq2.core_logic.large_variants import (
     load_forms,
     losses_and_gains_of_file,
     pair_defs,
+    rows_alone_inside_runs,
     runs_short_of_copies,
     select_best_per_vcf,
 )
@@ -215,16 +218,108 @@ class TestWhereNothingIsGivenUp(Made):
             1,
         )
 
-    def test_made_up_not_ruled_a_row_lost_on_both_copies_gives_up_its_guess(self):
-        # The second row has lost both copies. The run is read with one, and
-        # the match by exons asks for both, three of the two there are: the
-        # guess is given up and the second copy the row has lost is read as
-        # nothing. Whether it should be is not ruled; this is what is built.
-        genotypes, entered, _ = self.program(
-            EXONS_1_TO_3_ROW, loss(25304408, 25331683, sample="1/1:0")
+
+
+class TestTheGuessIsEnteredWithTheCopyLeft(Made):
+    """A row that has lost more copies than the run is read with."""
+
+    BOTH_COPIES = loss(25304408, 25331683, sample="1/1:0")
+
+    def test_made_up_the_run_leaves_the_row_one_copy(self):
+        best, pairs = self.readings(EXONS_1_TO_3_ROW, self.BOTH_COPIES)
+        (found,) = rows_alone_inside_runs(best)
+        self.assertEqual(found.match.matched_by, "best_guess_exons(RHD:7-10)")
+        self.assertEqual([run.matched_by for run in found.runs], ["form(sv_forms.tsv:11)"])
+        self.assertEqual(found.left.vcf.sample_value, "0/1:0")
+        self.assertEqual(found.left.written.sample_value, "1/1:0")
+        self.assertEqual(found.left.to_runs, 1)
+        entered = [found.left if match is found.match else match for match in best]
+        self.assertEqual(runs_short_of_copies(entered, pairs), [])
+        self.assertEqual(guesses_given_up_for_runs(entered, pairs), [])
+
+    def test_made_up_a_row_left_no_copy_is_not_given(self):
+        # One copy on each row, and both copies on each row: the run takes
+        # every copy the second row has lost, and the match by exons is left
+        # to be given up.
+        for first, second in (("0/1:1", "0/1:1"), ("1/1:0", "1/1:0")):
+            with self.subTest(first=first, second=second):
+                best, pairs = self.readings(
+                    loss(25271073, 25298347, sample=first),
+                    loss(25304408, 25331683, sample=second),
+                )
+                self.assertEqual(rows_alone_inside_runs(best), [])
+                (guess,) = guesses_given_up_for_runs(best, pairs)
+                self.assertEqual(guess.db.raw, EXONS_7_TO_10)
+
+    def test_made_up_a_run_left_out_takes_nothing_from_the_row(self):
+        best, _ = self.readings(EXONS_1_TO_3_ROW, self.BOTH_COPIES)
+        runs = [match for match in best if match.vcf.pieces]
+        self.assertEqual(rows_alone_inside_runs(best, runs), [])
+
+    def test_made_up_through_the_program_both_are_entered(self):
+        genotypes, entered, written = self.program(EXONS_1_TO_3_ROW, self.BOTH_COPIES)
+        self.assertEqual(
+            entered,
+            {
+                (f"1:{RHD_DELETION}", "form(sv_forms.tsv:11)"),
+                (f"1:{EXONS_7_TO_10}", "best_guess_exons(RHD:7-10)"),
+            },
+        )
+        # The definition matched by exons is one of several its allele
+        # needs, so alone it names no allele here.
+        self.assertEqual(genotypes["RHD"], "RHD*01N.01/RHD*10.00")
+        self.assertEqual(
+            [line for line in written if f"database=1:{EXONS_7_TO_10} " in line],
+            [
+                "Selected SV evidence: sample=made_up "
+                "database=1:25306595_DEL_25371 source=1:25304408_cnv_27kb "
+                "POS=25304408 END=25331683 SVLEN=-27275 GT=0/1 PS=. FILTER=PASS "
+                "matched_by=best_guess_exons(RHD:7-10) claim=D "
+                "GT_written=1/1 copies_to_run=1"
+            ],
+        )
+        self.assertEqual([line for line in written if line.startswith(GIVEN_UP)], [])
+        self.assertEqual([line for line in written if line.startswith(RUN_LEFT_OUT)], [])
+
+    def test_made_up_both_copies_on_both_rows_are_the_run_s(self):
+        genotypes, entered, written = self.program(
+            loss(25271073, 25298347, sample="1/1:0"), self.BOTH_COPIES
         )
         self.assertEqual(entered, {(f"1:{RHD_DELETION}", "form(sv_forms.tsv:11)")})
-        self.assertEqual(genotypes["RHD"], "RHD*01N.01/RHD*10.00")
+        self.assertEqual(genotypes["RHD"], "RHD*01N.01/RHD*01N.01")
+        self.assertEqual(len([line for line in written if line.startswith(GIVEN_UP)]), 1)
+
+    def test_made_up_a_piece_that_holds_one_exon_is_entered_with_its_copy_left(self):
+        # Three rows; the middle one, 80 bp, holds coding exon 9 alone and
+        # has lost both copies.
+        _, entered, written = self.program(
+            loss(25271073, 25321880),
+            loss(25321885, 25321965, sample="1/1:0"),
+            loss(25321970, 25331683),
+        )
+        self.assertEqual(
+            entered,
+            {
+                (f"1:{RHD_DELETION}", "form(sv_forms.tsv:11)"),
+                (f"1:{EXON_9}", "best_guess_exons(RHD:9)"),
+            },
+        )
+        (line,) = [line for line in written if f"database=1:{EXON_9} " in line]
+        self.assertTrue(line.endswith(" GT=0/1 PS=. FILTER=PASS "
+                                      "matched_by=best_guess_exons(RHD:9) claim=D "
+                                      "GT_written=1/1 copies_to_run=1"), line)
+
+    def test_made_up_not_ruled_each_is_entered_with_its_own_filter(self):
+        # The second row fails FILTER for the call itself. The run carries
+        # the value of every row of it and the match by exons that of its
+        # own row; what FILTER should do here is not ruled.
+        _, _, written = self.program(
+            EXONS_1_TO_3_ROW, loss(25304408, 25331683, sample="1/1:0", filter_value="cnvQual")
+        )
+        selected = [line for line in written if line.startswith("Selected SV evidence")]
+        self.assertEqual(len(selected), 2)
+        for line in selected:
+            self.assertIn(" FILTER=cnvQual ", line)
 
 
 if __name__ == "__main__":

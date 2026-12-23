@@ -4216,7 +4216,8 @@ def guesses_given_up_for_runs(
     the guess is left out. Where the run stays short of copies for another
     reason, the guess stands and the run is left out (``runs_short_of_copies``).
     A row that has lost more copies than the run is read with keeps the rest
-    for the guess, and nothing is given up.
+    for the guess, which is entered with them (``rows_alone_inside_runs``),
+    and nothing is given up.
 
     Args:
         matches (Iterable[MatchResult]): The matches to be entered, one for
@@ -4391,10 +4392,12 @@ def rows_alone_inside_runs(
     what it was itself left with. Two runs that overlap, neither inside the
     other, are not read so (``runs_short_of_copies``).
 
-    Only a row or run matched through a recorded shape is read so. A row
-    matched alone by its exons gives way to a run under
-    ``guesses_given_up_for_runs``. A run and a row or shorter run of it
-    matched to the same definition are one match already
+    A row matched alone by its coding exons to a definition never observed
+    is read so too where the runs leave it a copy: it is entered with the
+    copies left. Where they leave none it is not given here; the match by
+    exons then gives way to the run under ``guesses_given_up_for_runs``.
+    A row or run matched in another way is not read so. A run and a row or
+    shorter run of it matched to the same definition are one match already
     (``SvMatcher.match``).
 
     Args:
@@ -4425,8 +4428,10 @@ def rows_alone_inside_runs(
     for at in longest_first:
         match = held[at]
         event = match.vcf
+        # A row matched alone by its exons, to a definition never observed.
+        by_exons = bool(match.exons) and match.form is None and not event.pieces
         if (
-            match.form is None
+            (match.form is None and not by_exons)
             or match.beside
             or depth_direction(event) != LOSS
             or any(match is out for out in left_out)
@@ -4440,6 +4445,8 @@ def rows_alone_inside_runs(
         if event.pieces:
             reads[id(match)] = max(left, 0)
         if left < 1:
+            if by_exons:
+                continue
             found[at] = RowInsideRuns(match=match, runs=tuple(holding), left=None)
             continue
         found[at] = RowInsideRuns(

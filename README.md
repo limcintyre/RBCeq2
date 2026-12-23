@@ -194,7 +194,9 @@ definition, unphased; where none is left, the row alone enters nothing. A loss r
 that fits a recorded loss shape alone and is one of a run of loss rows that fits a
 longer shape gives its lost copies to the run first, since a deletion that ends at
 the row writes no loss beside it. The copies left are read as the row alone, and
-are added to the run's where both are shapes of one definition. A run of loss rows
+are added to the run's where both are shapes of one definition. A row of the run
+that alone fits, by its coding exons, a definition never observed is entered for it
+with the copies the run leaves, and not at all where none is left. A run of loss rows
 whose rows are all rows of a longer run that fits another shape is read the same
 way, the longer run first. Two runs that overlap, neither inside the other, are
 both left out where a row they share has lost too few copies for both. A run of
